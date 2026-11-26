@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %pip install --quiet --upgrade unitycatalog-ai
 # MAGIC %restart_python
 

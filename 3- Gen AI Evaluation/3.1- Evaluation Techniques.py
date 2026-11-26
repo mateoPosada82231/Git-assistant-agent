@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %pip install --quiet --upgrade backoff databricks-openai uv databricks-agents mlflow-skinny[databricks]
 # MAGIC dbutils.library.restartPython()
 
@@ -47,11 +51,6 @@ eval_dataset = [
 
 # COMMAND ----------
 
-# MAGIC %md
-# MAGIC ![llm-judges.png](../Includes/Images/llm-judges.png "LLM Judges")
-
-# COMMAND ----------
-
 from mlflow.genai.scorers import RelevanceToQuery, RetrievalRelevance, RetrievalGroundedness, Safety
 
 eval_results = mlflow.genai.evaluate(
@@ -72,11 +71,6 @@ eval_dataset_with_facts = [
         "expectations": {'expected_response': 'modified files, untracked files, and staged files'}
     }
 ]
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ![llm-judges.png](../Includes/Images/llm-judges-with-ground-truth.png "LLM Judges")
 
 # COMMAND ----------
 
