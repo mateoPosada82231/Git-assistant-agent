@@ -4,8 +4,8 @@
 **Entorno:** Databricks (Unity Catalog + Delta Lake + Vector Search + MLflow)
 **Repositorio:** `bootcamp-IA`
 **Rama:** `main`
-**Última actualización:** 2026-11-19
-**Estado:** Fase 1 (RAG) y Fase 2 (AI Agents) completadas. Fase 3 (Evaluación) en curso.
+**Última actualización:** 2026-12-03
+**Estado:** Fase 1 (RAG), Fase 2 (AI Agents) y Fase 3 (Evaluación) completadas.
 
 ---
 
@@ -26,8 +26,7 @@ Esta bitácora cubre lo trabajado hasta el momento:
 
 - **Fase 1 — RAG:** preparación de datos y creación del índice vectorial.
 - **Fase 2 — AI Agents:** funciones UC y agente tool-calling.
-
-La Fase 3 (evaluación) queda documentada como trabajo pendiente.
+- **Fase 3 — Evaluación:** evaluación con `mlflow.genai.evaluate`, guidelines y scorers de recuperación.
 
 ---
 
@@ -155,7 +154,21 @@ Todas se apoyan en la tabla `gold_docs_chunked` y en `project.catalog` / `projec
 
 ---
 
-## 7. Decisiones de diseño
+## 7. Fase 3 — Evaluación
+
+### 7.1 Notebook `3.1- Evaluation Techniques.py`
+
+- Carga `git_agent` (versión 1) y corre `mlflow.genai.evaluate` sobre un dataset de preguntas de Git con hechos esperados (`expected_facts` / `expected_response`).
+- Scorers: tres `Guidelines` (formato de respuesta, uso de comandos Git, referencias a la documentación) y tres de recuperación (`RetrievalRelevance`, `RetrievalGroundedness`, `RetrievalSufficiency`).
+- Última celda: registra el alias `challenger` y evalúa la versión 1 contra la versión más reciente.
+
+### 7.2 Resultado
+
+Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de las preguntas los scorers de recuperación fallaron porque el contexto recuperado no fue suficiente para el juez; en el resto puntúan. Es el comportamiento esperado de la evaluación, no un defecto del notebook.
+
+---
+
+## 8. Decisiones de diseño
 
 1. **Adaptación del dataset:** el material original era de un curso con ejemplos de teléfonos. Se reemplazó por documentación de Git y se eliminaron todas las referencias al dominio anterior (tablas `smartphones`/`inventory_stock`, agente `dphone_agent`, índice `dphone_vs_index`, preguntas y guidelines de ejemplo).
 2. **Schema único `git-assistnat-agent`:** tablas, funciones, caché y checkpoints viven en el mismo schema que el volumen del dataset.
@@ -164,10 +177,13 @@ Todas se apoyan en la tabla `gold_docs_chunked` y en `project.catalog` / `projec
 5. **Sin descarga desde S3:** se eliminó `download_dataset`; el dataset ya está en el volumen.
 6. **Silver sin `ai_parse_document`:** markdown y texto se decodifican directo; solo el CSV pasa por LLM.
 7. **Chunking por páginas:** los separadores respetan `== page ==` para conservar la estructura de los documentos.
+8. **Span de referencia en la evaluación:** `run_agent` consulta siempre `git_vs_index` antes de llamar al agente para garantizar un span `RETRIEVER` en el trace; sin él, los tres scorers de recuperación quedan en null.
+9. **`@mlflow.trace` explícito en los wrappers:** el autotraceo de `ResponsesAgent` hace que MLflow no envuelva el `predict_fn` durante `evaluate`, así que la raíz del trace no llevaba los datos de la fila.
+10. **Alias `challenger` registrado en `3.1`:** `2.4` solo hace `register_model`; sin `set_registered_model_alias`, `models:/...@challenger` no resuelve.
 
 ---
 
-## 8. Problemas encontrados y soluciones
+## 9. Problemas encontrados y soluciones
 
 | Problema | Causa | Solución |
 |---|---|---|
@@ -179,10 +195,14 @@ Todas se apoyan en la tabla `gold_docs_chunked` y en `project.catalog` / `projec
 | Tablas `raw/*.csv` inexistentes | Se arrastraban del dataset anterior | Se eliminaron `create_agent_tables` y `create_batch_tables` |
 | Descarga S3 redundante | El dataset ya estaba en el volumen | Se eliminó `download_dataset` y el parámetro `uri` |
 | Modelo/índice con nombres de teléfonos | Restos del curso | Renombrados a `git_agent` y `git_vs_index` |
+| Trace de evaluación sin datos de la fila | `ResponsesAgent` se auto-traza y MLflow no envolvía el wrapper | `@mlflow.trace` explícito en `predict_wrapper` y `challenger_predict_wrapper` |
+| Scorers de recuperación en null | El agente no siempre emite un span `RETRIEVER` | Consulta de referencia a `git_vs_index` antes de cada llamada |
+| `models:/...@challenger` no resolvía | `2.4` nunca registraba el alias | Alias registrado en `3.1` apuntando a la versión más nueva |
+| Extracción de respuesta con `TypeError` | `predict()` devuelve un objeto pydantic, no un dict | `extract_response_text()` tolera dict y pydantic |
 
 ---
 
-## 9. Estado actual y próximos pasos
+## 10. Estado actual y próximos pasos
 
 ### Completado
 
@@ -191,20 +211,21 @@ Todas se apoyan en la tabla `gold_docs_chunked` y en `project.catalog` / `projec
 - [x] Índice `git_vs_index` y pruebas de búsqueda.
 - [x] Funciones UC (`search_git_docs`, `get_current_user`, `build_reference`).
 - [x] Agente tool-calling `git_agent` con registro y despliegue configurados.
+- [x] Cierre de Fase 3: evaluación con `mlflow.genai.evaluate` y guidelines de Git.
+- [x] `README.md` actualizado con arquitectura, dataset y guía de ejecución.
 
 ### Pendiente
 
 - [ ] Ejecución end-to-end documentada con evidencias (capturas/tablas).
-- [ ] Cierre de Fase 3: evaluación con `mlflow.genai.evaluate` y guidelines de Git.
-- [x] `README.md` actualizado con arquitectura, dataset y guía de ejecución.
 - [ ] Entrega final.
 
 ---
 
-## 10. Evidencia de commits
+## 11. Evidencia de commits
 
 | Commit | Fecha | Descripción |
 |---|---|---|
+| `99d31c8` | 2026-12-03 | Notebook de evaluación 3.1: trace, span de recuperación, alias `challenger` |
 | `c404a78` | 2026-11-19 | Fix de errores tras pruebas en Databricks |
 | `c6535aa` | 2026-11-19 | Refactor del agente Git: modelo, evaluación y tool-calling |
 | `ba0dc96` | 2026-11-19 | Guías de Git: SSH, tags, PRs, conflictos, seguridad, stash, aliases |

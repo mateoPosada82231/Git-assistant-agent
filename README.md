@@ -128,7 +128,7 @@ Total: 13 archivos.
 3. **Fase 2 — AI Agents** (requiere el índice ya creado):
    1. `2.3- Agents with UC Functions.py` → funciones UC
    2. `2.4- driver (git_agent).py` → agente, logging, registro y despliegue
-4. **Fase 3 — Evaluación** (pendiente): `3.1- Evaluation Techniques.py`.
+4. **Fase 3 — Evaluación** (requiere el agente registrado en 2.4): `3.1- Evaluation Techniques.py` → run de `mlflow.genai.evaluate` con scorers de guidelines y de recuperación.
 
 ---
 
@@ -153,7 +153,7 @@ Total: 13 archivos.
 |---|---|
 | 1 — RAG (Bronze → Silver → Gold → Vector Search) | Completada |
 | 2 — AI Agents (Funciones UC + agente tool-calling) | Completada |
-| 3 — Evaluación | Pendiente |
+| 3 — Evaluación (mlflow.genai.evaluate) | Completada |
 
 El detalle de decisiones, problemas y evidencias está en [`BITACORA.md`](BITACORA.md).
 
