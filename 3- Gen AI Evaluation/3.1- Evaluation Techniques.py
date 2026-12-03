@@ -22,15 +22,54 @@ loaded_model = mlflow.pyfunc.load_model(logged_model_uri)
 
 # COMMAND ----------
 
-def predict_wrapper(query):
+from databricks_openai import VectorSearchRetrieverTool
+
+# RetrievalRelevance / RetrievalGroundedness / RetrievalSufficiency need a RETRIEVER span
+# in the trace. The agent only emits one when it happens to pick the Vector Search tool,
+# so we always retrieve from the index created in 1.2 before asking the agent. Both agent
+# tools read the same gold_docs_chunked table, so the corpus scored here is the corpus the
+# agent answers from. Costs one extra vector search per row.
+reference_retriever = VectorSearchRetrieverTool(
+    index_name=f"{project.catalog}.{project.schema}.git_vs_index"
+)
+
+
+def get_item_field(item, key, default=None):
+    """Read a field from a Responses API item, which may be a dict or a pydantic model."""
+    if isinstance(item, dict):
+        return item.get(key, default)
+    return getattr(item, key, default)
+
+
+def extract_response_text(response):
+    """Return the text of the last assistant message in a Responses API response."""
+    for item in reversed(get_item_field(response, "output") or []):
+        if get_item_field(item, "type") != "message":
+            continue
+        for block in get_item_field(item, "content") or []:
+            if get_item_field(block, "type") == "output_text":
+                return get_item_field(block, "text")
+
+    return None
+
+
+def run_agent(model, query):
+    """Record reference retrieval in the trace, then run the agent and return its text."""
+    reference_retriever.execute(query=query)
+
     model_input = {
         "input": [
             {"role": "user", "content": query}
         ]
     }
-    response = loaded_model.predict(model_input)
+    response = model.predict(model_input)
 
-    return response["output"][-1]["content"][0]["text"]
+    return extract_response_text(response)
+
+
+@mlflow.trace
+def predict_wrapper(query):
+    return run_agent(loaded_model, query)
 
 # COMMAND ----------
 
@@ -138,32 +177,30 @@ eval_results.result_df
 
 # COMMAND ----------
 
+from mlflow.tracking import MlflowClient
+
+mlflow.set_registry_uri("databricks-uc")
+client = MlflowClient()
+
 model_name = f"{project.catalog}.{project.schema}.git_agent"
-#model_version = 2
-#logged_model_uri = f"models:/{model_name}/{model_version}"
 model_alias = "challenger"
+
+# 2.4 only calls mlflow.register_model, so the "challenger" alias does not exist yet
+# and models:/<name>@challenger would fail to resolve. Point it at the newest
+# registered version before loading.
+registered_versions = client.search_model_versions(f"name='{model_name}'")
+challenger_version = max(int(version.version) for version in registered_versions)
+client.set_registered_model_alias(model_name, model_alias, str(challenger_version))
+
 logged_model_uri = f"models:/{model_name}@{model_alias}"
 
 challenger_model = mlflow.pyfunc.load_model(logged_model_uri)
 
 # COMMAND ----------
 
+@mlflow.trace
 def challenger_predict_wrapper(query):
-    model_input = {
-        "input": [
-            {"role": "user", "content": query}
-        ]
-    }
-    response = challenger_model.predict(model_input)
-
-    for item in reversed(response["output"]):
-        if item.get("type") == "message":
-            if "content" in item:
-                for content_item in item["content"]:
-                    if content_item.get("type") == "output_text":
-                        return content_item["text"]
-    
-    return None
+    return run_agent(challenger_model, query)
 
 challenger_results = mlflow.genai.evaluate(
     predict_fn=challenger_predict_wrapper,
