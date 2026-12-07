@@ -20,7 +20,7 @@
 
 # COMMAND ----------
 
-inference_table_name = f"{project.catalog}.{project.schema}.git_agent_endpoint_payload"
+inference_table_name = f"`{project.catalog}`.`{project.schema}`.git_agent_endpoint_payload"
 
 if not spark.catalog.tableExists(inference_table_name):
     raise RuntimeError(
@@ -131,7 +131,7 @@ def create_processed_table_if_not_exists(table_name, requests_with_metrics):
 # COMMAND ----------
 
 checkpoint_location = f"{project.cache_volume}/git_agent_processed_inferences"
-processed_table_name = f"{project.catalog}.{project.schema}.git_agent_processed_inferences"
+processed_table_name = f"`{project.catalog}`.`{project.schema}`.git_agent_processed_inferences"
 
 requests_raw_df = spark.readStream.table(inference_table_name)
 
