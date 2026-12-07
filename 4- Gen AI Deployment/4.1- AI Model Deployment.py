@@ -93,19 +93,34 @@ except ResourceDoesNotExist:
 
 # Inference tables can only be enabled once the endpoint exists. Running this after the
 # endpoint is ready also makes the notebook safe to re-run.
-w.serving_endpoints.put_ai_gateway(
-    name=serving_endpoint_name,
-    inference_table_config=AiGatewayInferenceTableConfig(
-        catalog_name=project.catalog,
-        schema_name=project.schema,
-        table_name_prefix=serving_endpoint_name,
-        enabled=True,
-    ),
-)
-
+#
+# Not every workspace supports payload logging for agent endpoints: some reject the call
+# with `NotFound: Inference table is not currently supported for this endpoint type`. The
+# endpoint itself is already serving at that point, so the failure must not abort the
+# notebook; it only leaves `4.2` without data.
 inference_table_name = f"{project.catalog}.{project.schema}.{serving_endpoint_name}_payload"
+
+try:
+    w.serving_endpoints.put_ai_gateway(
+        name=serving_endpoint_name,
+        inference_table_config=AiGatewayInferenceTableConfig(
+            catalog_name=project.catalog,
+            schema_name=project.schema,
+            table_name_prefix=serving_endpoint_name,
+            enabled=True,
+        ),
+    )
+    print(f"Inference payload table enabled: {inference_table_name}")
+except Exception as error:
+    inference_table_name = None
+    print(
+        "WARNING: this workspace does not accept inference tables for the agent endpoint "
+        f"({type(error).__name__}: {error}).\n"
+        f"The endpoint '{serving_endpoint_name}' is still usable, but it will not log "
+        "payloads and `4.2- Online Monitoring` will have no data to read."
+    )
+
 print(f"Serving {model_fullname} (v{latest_model_version}) at '{serving_endpoint_name}'")
-print(f"Inference payload table: {inference_table_name}")
 
 # COMMAND ----------
 
@@ -139,7 +154,12 @@ print(f"Inference payload table: {inference_table_name}")
 
 # COMMAND ----------
 
-if spark.catalog.tableExists(inference_table_name):
+if inference_table_name is None:
+    print(
+        "Payload logging is disabled for this endpoint in this workspace, so there is "
+        "nothing to inspect. The agent itself is reachable through the endpoint."
+    )
+elif spark.catalog.tableExists(inference_table_name):
     display(spark.table(inference_table_name))
 else:
     print(
