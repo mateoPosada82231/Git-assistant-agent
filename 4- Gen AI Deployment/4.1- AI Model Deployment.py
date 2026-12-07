@@ -1,0 +1,144 @@
+# Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
+# MAGIC %md
+# MAGIC # Phase 4 — AI Model Deployment
+# MAGIC
+# MAGIC Deploys the latest registered version of the Git assistant agent to a dedicated
+# MAGIC Model Serving endpoint and enables inference table logging so the requests and
+# MAGIC responses can be monitored in `4.2- Online Monitoring`.
+
+# COMMAND ----------
+
+# MAGIC %run ../Includes/Lab_Setup
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Resolve the model to deploy
+# MAGIC `2.4- driver (git_agent).py` registers the agent in Unity Catalog as `git_agent`.
+# MAGIC We deploy the newest registered version instead of hardcoding a version number.
+
+# COMMAND ----------
+
+from mlflow.tracking import MlflowClient
+
+model_fullname = f"{project.catalog}.{project.schema}.git_agent"
+
+mlflow_client = MlflowClient()
+model_versions = mlflow_client.search_model_versions(f"name='{model_fullname}'")
+
+if not model_versions:
+    raise ValueError(f"No registered versions found for {model_fullname}. Run 2.4 first.")
+
+latest_model_version = max(int(version.version) for version in model_versions)
+
+print(f"Model: {model_fullname}")
+print(f"Latest registered version: {latest_model_version}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Create the serving endpoint
+# MAGIC The endpoint uses `scale_to_zero_enabled` to reduce cost when idle and
+# MAGIC `auto_capture_config` to write an inference payload table named
+# MAGIC `<endpoint_name>_payload` in the project schema.
+
+# COMMAND ----------
+
+from datetime import timedelta
+
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import ResourceDoesNotExist
+from databricks.sdk.service.serving import (
+    AutoCaptureConfigInput,
+    EndpointCoreConfigInput,
+    ServedEntityInput,
+)
+
+serving_endpoint_name = "git_agent_endpoint"
+
+served_entities = [
+    ServedEntityInput(
+        entity_name=model_fullname,
+        entity_version=str(latest_model_version),
+        scale_to_zero_enabled=True,
+        workload_size="Small",
+    )
+]
+
+auto_capture_config = AutoCaptureConfigInput(
+    catalog_name=project.catalog,
+    schema_name=project.schema,
+    table_name_prefix=serving_endpoint_name,
+    enabled=True,
+)
+
+w = WorkspaceClient()
+
+try:
+    w.serving_endpoints.get(serving_endpoint_name)
+    print(f"Updating existing endpoint: {serving_endpoint_name}")
+    w.serving_endpoints.update_config_and_wait(
+        name=serving_endpoint_name,
+        served_entities=served_entities,
+        auto_capture_config=auto_capture_config,
+        timeout=timedelta(minutes=40),
+    )
+except ResourceDoesNotExist:
+    print(f"Creating endpoint: {serving_endpoint_name}")
+    w.serving_endpoints.create_and_wait(
+        name=serving_endpoint_name,
+        config=EndpointCoreConfigInput(
+            name=serving_endpoint_name,
+            served_entities=served_entities,
+            auto_capture_config=auto_capture_config,
+        ),
+        timeout=timedelta(minutes=40),
+    )
+
+inference_table_name = f"{project.catalog}.{project.schema}.{serving_endpoint_name}_payload"
+print(f"Serving {model_fullname} (v{latest_model_version}) at '{serving_endpoint_name}'")
+print(f"Inference payload table: {inference_table_name}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Query the deployed agent
+# MAGIC The project has no external ticketing system, so this notebook uses a small set of
+# MAGIC example Git questions as the incoming requests. Real traffic would come from the
+# MAGIC application that calls the endpoint.
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC WITH git_requests (id, description, status) AS (
+# MAGIC   VALUES
+# MAGIC     (1, 'How do I resolve a merge conflict?', 'open'),
+# MAGIC     (2, 'How do I undo the last commit but keep the changes?', 'open'),
+# MAGIC     (3, 'What is the difference between git merge and git rebase?', 'open')
+# MAGIC )
+# MAGIC SELECT description,
+# MAGIC        ai_query(endpoint => 'git_agent_endpoint', request => description) AS response
+# MAGIC FROM git_requests
+# MAGIC WHERE status = 'open'
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Inspect the logged requests
+# MAGIC Inference tables are created after the first request reaches the endpoint, and log
+# MAGIC delivery can take up to an hour. Run the cell below after the queries above have
+# MAGIC been logged.
+
+# COMMAND ----------
+
+if spark.catalog.tableExists(inference_table_name):
+    display(spark.table(inference_table_name))
+else:
+    print(
+        f"{inference_table_name} does not exist yet. Send a request to "
+        f"'{serving_endpoint_name}' and wait for the logs, then run this cell again."
+    )

@@ -4,8 +4,8 @@
 **Entorno:** Databricks (Unity Catalog + Delta Lake + Vector Search + MLflow)
 **Repositorio:** `bootcamp-IA`
 **Rama:** `main`
-**Última actualización:** 2026-12-03
-**Estado:** Fase 1 (RAG), Fase 2 (AI Agents) y Fase 3 (Evaluación) completadas.
+**Última actualización:** 2026-12-07
+**Estado:** Fases 1 (RAG), 2 (AI Agents) y 3 (Evaluación) completadas. Fase 4 (Despliegue y monitoreo) implementada, pendiente de ejecución en Databricks.
 
 ---
 
@@ -27,6 +27,7 @@ Esta bitácora cubre lo trabajado hasta el momento:
 - **Fase 1 — RAG:** preparación de datos y creación del índice vectorial.
 - **Fase 2 — AI Agents:** funciones UC y agente tool-calling.
 - **Fase 3 — Evaluación:** evaluación con `mlflow.genai.evaluate`, guidelines y scorers de recuperación.
+- **Fase 4 — Despliegue y monitoreo:** endpoint dedicado en Model Serving, inference tables y monitoreo en línea de tokens y toxicidad.
 
 ---
 
@@ -70,6 +71,12 @@ Volumen UC (dataset)
         │
         ▼
 2.4 Agente tool-calling  →  git_agent  (MLflow + UC + Vector Search)
+        │
+        ▼
+4.1 Deployment  →  git_agent_endpoint  (Model Serving + inference table)
+        │
+        ▼
+4.2 Monitoring  →  git_agent_processed_inferences  (tokens + toxicidad)
 ```
 
 Infraestructura común: `Includes/Lab_Setup.ipynb` define `ProjectSetup`, que fija catálogo, schema, volumen del dataset, `_cache` y `_checkpoint`.
@@ -168,7 +175,34 @@ Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de l
 
 ---
 
-## 8. Decisiones de diseño
+## 8. Fase 4 — Despliegue y monitoreo en línea
+
+### 8.1 Notebook `4.1- AI Model Deployment.py`
+
+- Reutiliza `Includes/Lab_Setup.ipynb` como el resto del proyecto (`project` en lugar del `course` del material original).
+- Resuelve la última versión registrada de `git_agent` con `MlflowClient` en lugar de hardcodear un número de versión.
+- Crea (o actualiza si ya existe) el endpoint **`git_agent_endpoint`** con `WorkspaceClient.serving_endpoints`:
+  - `scale_to_zero_enabled = True`,
+  - `workload_size = "Small"`,
+  - `auto_capture_config` habilitado sobre `project.catalog` / `project.schema`.
+  - Configuración armada con `ServedEntityInput` / `AutoCaptureConfigInput` (API vigente, en lugar del `served_models` deprecado).
+- El endpoint genera la inference table **`git_agent_endpoint_payload`**.
+- Consulta de prueba con `ai_query` sobre un `VALUES` de preguntas de Git, como reemplazo de la tabla de tickets del curso.
+- La última celda solo muestra la tabla si ya existe; la inference table aparece después de la primera request y el log puede tardar hasta una hora.
+
+### 8.2 Notebook `4.2- Online Monitoring.py`
+
+- Lee la inference table **`git_agent_endpoint_payload`**.
+- `unpack_requests` extrae la última pregunta del request (`input[*].content`) y el último texto de la response (`output[*].content[*].text`), filtrando `status_code = 200`.
+- Calcula por fila:
+  - `token_count_input` / `token_count_output` con `tiktoken`,
+  - `toxicity_input` / `toxicity_output` con `evaluate` (modelo de toxicidad).
+- Escribe en streaming (`trigger(availableNow=True)`) a la tabla **`git_agent_processed_inferences`**, con checkpoint en `{project.cache_volume}/git_agent_processed_inferences`.
+- Antes de escribir descarta las columnas de metadatos del payload, pero solo las que existen en la tabla real: las inference tables legacy y las de AI Gateway usan nombres distintos (`date`/`timestamp_ms` vs. `request_date`/`request_time`/`requester`).
+
+---
+
+## 9. Decisiones de diseño
 
 1. **Adaptación del dataset:** el material original era de un curso con ejemplos de teléfonos. Se reemplazó por documentación de Git y se eliminaron todas las referencias al dominio anterior (tablas `smartphones`/`inventory_stock`, agente `dphone_agent`, índice `dphone_vs_index`, preguntas y guidelines de ejemplo).
 2. **Schema único `git-assistnat-agent`:** tablas, funciones, caché y checkpoints viven en el mismo schema que el volumen del dataset.
@@ -180,10 +214,17 @@ Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de l
 8. **Span de referencia en la evaluación:** `run_agent` consulta siempre `git_vs_index` antes de llamar al agente para garantizar un span `RETRIEVER` en el trace; sin él, los tres scorers de recuperación quedan en null.
 9. **`@mlflow.trace` explícito en los wrappers:** el autotraceo de `ResponsesAgent` hace que MLflow no envuelva el `predict_fn` durante `evaluate`, así que la raíz del trace no llevaba los datos de la fila.
 10. **Alias `challenger` registrado en `3.1`:** `2.4` solo hace `register_model`; sin `set_registered_model_alias`, `models:/...@challenger` no resuelve.
+11. **Endpoint dedicado de Fase 4:** `2.4` despliega la línea base con `agents.deploy`; `4.1` promueve la última versión registrada a un endpoint propio (`git_agent_endpoint`) para separar el despliegue operativo del notebook de autoría.
+12. **Inference table por configuración explícita:** el endpoint se crea con `auto_capture_config` (prefijo `git_agent_endpoint`), de modo que `4.2` tenga una tabla de payloads estable (`git_agent_endpoint_payload`) sin depender de la UI.
+13. **Requests de prueba sin tabla de tickets:** el proyecto no tiene un sistema externo de tickets, así que `4.1` consulta un `VALUES` con preguntas de Git. En producción, la aplicación que use el endpoint genera el tráfico real.
+14. **Versión dinámica del modelo:** `4.1` toma `max(version)` del modelo registrado para que el notebook siga funcionando después de re-registrar `git_agent` en `2.4`.
+15. **Endpoint configurado con `ServedEntityInput`:** `4.1` usa `served_entities` y `AutoCaptureConfigInput` tipados en lugar de `served_models` + `from_dict`, porque `served_models` está deprecado en la API de Serving.
+16. **Metadatos del payload tolerantes al tipo de tabla:** `4.2` descarta solo las columnas de metadatos que existen, porque el material del curso asumía una única variante de inference table y el `drop` de una columna inexistente aborta el notebook.
+17. **Guarda de primera ejecución:** `4.1` y `4.2` verifican con `spark.catalog.tableExists` que la inference table ya exista antes de mostrarla, para que la primera corrida no falle mientras el endpoint todavía no registró tráfico.
 
 ---
 
-## 9. Problemas encontrados y soluciones
+## 10. Problemas encontrados y soluciones
 
 | Problema | Causa | Solución |
 |---|---|---|
@@ -199,10 +240,18 @@ Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de l
 | Scorers de recuperación en null | El agente no siempre emite un span `RETRIEVER` | Consulta de referencia a `git_vs_index` antes de cada llamada |
 | `models:/...@challenger` no resolvía | `2.4` nunca registraba el alias | Alias registrado en `3.1` apuntando a la versión más nueva |
 | Extracción de respuesta con `TypeError` | `predict()` devuelve un objeto pydantic, no un dict | `extract_response_text()` tolera dict y pydantic |
+| Referencias de teléfonos en Fase 4 | Material original del curso (`dphone_endpoint`, `dphone_agent`, `customer_support_tickets`) | Renombrados a `git_agent_endpoint`, `git_agent`, preguntas Git inline |
+| `Lab_Setup_04` inexistente | El material original traía un setup propio de la fase 4 | `%run ../Includes/Lab_Setup` y `project` en ambos notebooks |
+| Endpoint no re-ejecutable | `create_and_wait` falla si el endpoint ya existe | `get` + `update_config_and_wait`, o `create_and_wait` si no existe |
+| Inference table inexistente | El curso asumía `dphone_inference_payload` ya creada | `auto_capture_config` habilitado en el endpoint |
+| `status_code` comparado como string | Tipo de columna distinto entre payloads | Cast explícito a string antes de comparar con `"200"` |
+| Tokens con valores nulos | `tiktoken` falla con `None` | `fillna("")` en los pandas UDF |
+| `drop` de metadatos con nombres de otra variante de inference table | El curso asumía las columnas de una sola variante | Se descartan solo las columnas presentes en la tabla real |
+| `display` de la inference table antes de que exista | El endpoint todavía no había registrado tráfico | Guarda con `spark.catalog.tableExists` y mensaje de espera |
 
 ---
 
-## 10. Estado actual y próximos pasos
+## 11. Estado actual y próximos pasos
 
 ### Completado
 
@@ -213,15 +262,17 @@ Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de l
 - [x] Agente tool-calling `git_agent` con registro y despliegue configurados.
 - [x] Cierre de Fase 3: evaluación con `mlflow.genai.evaluate` y guidelines de Git.
 - [x] `README.md` actualizado con arquitectura, dataset y guía de ejecución.
+- [x] Fase 4 implementada: `4.1` (endpoint + inference table) y `4.2` (monitoreo en streaming).
 
 ### Pendiente
 
+- [ ] Ejecutar `4.1` y `4.2` en Databricks y documentar evidencias (endpoint, payloads, tabla procesada).
 - [ ] Ejecución end-to-end documentada con evidencias (capturas/tablas).
 - [ ] Entrega final.
 
 ---
 
-## 11. Evidencia de commits
+## 12. Evidencia de commits
 
 | Commit | Fecha | Descripción |
 |---|---|---|

@@ -2,7 +2,7 @@
 
 Asistente basado en RAG (Retrieval-Augmented Generation) que responde preguntas sobre Git usando un dataset propio de documentación, desplegado sobre Databricks con Unity Catalog, Delta Lake, Vector Search y MLflow.
 
-El proyecto recorre el ciclo completo: ingesta de documentos, pipeline Medallion (Bronze → Silver → Gold), indexación vectorial, funciones de Unity Catalog y agente tool-calling registrado y desplegable.
+El proyecto recorre el ciclo completo: ingesta de documentos, pipeline Medallion (Bronze → Silver → Gold), indexación vectorial, funciones de Unity Catalog, agente tool-calling registrado, despliegue en Model Serving con inference tables y monitoreo en línea.
 
 ---
 
@@ -28,6 +28,12 @@ Volumen UC (dataset)
         │
         ▼
 2.4 Agente tool-calling  →  git_agent  (MLflow + UC + Vector Search)
+        │
+        ▼
+4.1 Deployment  →  git_agent_endpoint  (Model Serving + inference table)
+        │
+        ▼
+4.2 Monitoring  →  git_agent_processed_inferences  (tokens + toxicidad)
 ```
 
 Infraestructura común: `Includes/Lab_Setup.ipynb` define `ProjectSetup`, que fija catálogo, schema, volumen del dataset, `_cache` y `_checkpoint`.
@@ -50,6 +56,9 @@ Infraestructura común: `Includes/Lab_Setup.ipynb` define `ProjectSetup`, que fi
 │   └── 2.4- driver (git_agent).py
 ├── 3- Gen AI Evaluation/
 │   └── 3.1- Evaluation Techniques.py
+├── 4- Gen AI Deployment/
+│   ├── 4.1- AI Model Deployment.py
+│   └── 4.2- Online Monitoring.py
 ├── dataset/                         # Base de conocimiento (documentación Git)
 ├── BITACORA.md                      # Bitácora del proyecto
 └── README.md
@@ -113,7 +122,7 @@ Total: 13 archivos.
   - `databricks-gpt-oss-20b` (conversión de CSV a markdown),
   - `databricks-gte-large-en` (embeddings),
   - `databricks-gpt-oss-120b` (agente).
-- Permisos para crear tablas, volúmenes, funciones UC, índices de Vector Search y modelos en Unity Catalog.
+- Permisos para crear tablas, volúmenes, funciones UC, índices de Vector Search, modelos en Unity Catalog y endpoints de Model Serving con inference tables.
 
 ---
 
@@ -129,6 +138,9 @@ Total: 13 archivos.
    1. `2.3- Agents with UC Functions.py` → funciones UC
    2. `2.4- driver (git_agent).py` → agente, logging, registro y despliegue
 4. **Fase 3 — Evaluación** (requiere el agente registrado en 2.4): `3.1- Evaluation Techniques.py` → run de `mlflow.genai.evaluate` con scorers de guidelines y de recuperación.
+5. **Fase 4 — Despliegue y monitoreo** (requiere `git_agent` registrado y el índice `git_vs_index`):
+   1. `4.1- AI Model Deployment.py` → endpoint `git_agent_endpoint` con inference table y consultas de prueba con `ai_query`.
+   2. `4.2- Online Monitoring.py` → tabla `git_agent_processed_inferences` con tokens y toxicidad calculados sobre los payloads registrados.
 
 ---
 
@@ -144,6 +156,9 @@ Total: 13 archivos.
 | `get_current_user` | Función UC | Devuelve el usuario de la sesión |
 | `build_reference` | Función UC (Python) | Arma una referencia corta de un chunk |
 | `git_agent` | Modelo UC | Agente tool-calling registrado y desplegable |
+| `git_agent_endpoint` | Endpoint de Model Serving | Endpoint dedicado del agente, con scale-to-zero e inference table |
+| `git_agent_endpoint_payload` | Tabla Delta | Payloads crudos de request/response registrados por el endpoint |
+| `git_agent_processed_inferences` | Tabla Delta | Inferencias desempaquetadas con conteo de tokens y toxicidad |
 
 ---
 
@@ -154,6 +169,7 @@ Total: 13 archivos.
 | 1 — RAG (Bronze → Silver → Gold → Vector Search) | Completada |
 | 2 — AI Agents (Funciones UC + agente tool-calling) | Completada |
 | 3 — Evaluación (mlflow.genai.evaluate) | Completada |
+| 4 — Despliegue y monitoreo (Model Serving + inference tables) | Implementada, pendiente de ejecución en Databricks |
 
 El detalle de decisiones, problemas y evidencias está en [`BITACORA.md`](BITACORA.md).
 
@@ -168,3 +184,4 @@ El detalle de decisiones, problemas y evidencias está en [`BITACORA.md`](BITACO
   ```
 - Los documentos `.md` y `.txt` se decodifican directamente a UTF-8. Solo el `.csv` se convierte a tabla markdown con `ai_query`.
 - El chunking usa `chunk_size = 1500` y `chunk_overlap = 150`, respetando los separadores `== page ==`.
+- El endpoint `git_agent_endpoint` registra sus payloads en `git_agent_endpoint_payload`; esa tabla aparece después de la primera request al endpoint.
