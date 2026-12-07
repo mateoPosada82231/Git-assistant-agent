@@ -59,6 +59,11 @@ Infraestructura común: `Includes/Lab_Setup.ipynb` define `ProjectSetup`, que fi
 ├── 4- Gen AI Deployment/
 │   ├── 4.1- AI Model Deployment.py
 │   └── 4.2- Online Monitoring.py
+├── front/                           # Chat web + proxy para consumir el endpoint
+│   ├── public/                      # HTML/CSS/JS sin build step
+│   ├── server.js                    # Proxy Node (el token vive acá, no en el browser)
+│   ├── env.example                  # Plantilla; copiar a .env (gitignored)
+│   └── README.md
 ├── dataset/                         # Base de conocimiento (documentación Git)
 ├── BITACORA.md                      # Bitácora del proyecto
 └── README.md
@@ -144,6 +149,39 @@ Total: 13 archivos.
 
 ---
 
+## Front de consumo
+
+`front/` es una interfaz de una sola pregunta para consumir `git_agent_endpoint`. Un proxy en
+Node sirve el front y guarda el token en el servidor: el navegador nunca lo ve y no hay CORS
+de por medio.
+
+Cada pregunta es independiente. El endpoint es stateless (`session_id` solo etiqueta el trace
+de MLflow), así que no hay hilo de conversación: la respuesta nueva reemplaza a la anterior.
+
+```powershell
+cd front
+Copy-Item env.example .env    # completar DATABRICKS_TOKEN
+npm install
+npm start                     # http://localhost:3000
+```
+
+El token va únicamente en `front/.env` (gitignored). Detalle de variables, endpoints del
+proxy y decisiones en [`front/README.md`](front/README.md).
+
+### Despliegue como Databricks App
+
+`front/` también es una Databricks App: `front/app.yaml` le dice al runtime cómo arrancar el
+proxy, y el único módulo nuevo es el canje de credenciales. Dentro de la app **no hay token**:
+el runtime inyecta `DATABRICKS_HOST`, `PORT` y las credenciales del service principal de la
+app, y `server.js` las canjea por un token OAuth (scope `all-apis`) que cachea hasta que
+expira. El service principal necesita `CAN QUERY` sobre `git_agent_endpoint`.
+
+Se despliega desde **Databricks Apps → Create app → From Git**, apuntando a este repo con
+**Source code path** `front`. Pasos detallados, límites de Free Edition y troubleshooting en
+[`front/README.md`](front/README.md#despliegue-como-databricks-app).
+
+---
+
 ## Artefactos generados
 
 | Artefacto | Tipo | Descripción |
@@ -169,7 +207,9 @@ Total: 13 archivos.
 | 1 — RAG (Bronze → Silver → Gold → Vector Search) | Completada |
 | 2 — AI Agents (Funciones UC + agente tool-calling) | Completada |
 | 3 — Evaluación (mlflow.genai.evaluate) | Completada |
-| 4 — Despliegue y monitoreo (Model Serving + inference tables) | Implementada, pendiente de ejecución en Databricks |
+| 4 — Despliegue y monitoreo (Model Serving + inference tables) | Endpoint desplegado y respondiendo. El workspace rechaza inference tables para endpoints de agente, así que `4.2` queda sin datos. |
+| Front de consumo (una pregunta + proxy `front/`) | Implementado; verificado con un mock local |
+| Despliegue como Databricks App (`front/app.yaml`) | Preparado; requiere crear la app y darle `CAN QUERY` sobre el endpoint |
 
 El detalle de decisiones, problemas y evidencias está en [`BITACORA.md`](BITACORA.md).
 

@@ -1,0 +1,19 @@
+﻿{
+  "name": "git-assistant-front",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal chat front + proxy for the git_agent_endpoint Model Serving endpoint",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0"
+  }
+}

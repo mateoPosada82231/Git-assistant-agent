@@ -1,0 +1,14 @@
+# Databricks Apps entry point.
+#
+# The runtime injects DATABRICKS_HOST, PORT (set to DATABRICKS_APP_PORT) and the app service
+# principal credentials (DATABRICKS_CLIENT_ID / DATABRICKS_CLIENT_SECRET). This file holds
+# no secrets: `server.js` exchanges those credentials for an OAuth token at runtime.
+command:
+  - npm
+  - run
+  - start
+
+# Wait until the proxy answers before marking the deployment as successful.
+health_check:
+  path: /api/health
+  timeout_seconds: 60

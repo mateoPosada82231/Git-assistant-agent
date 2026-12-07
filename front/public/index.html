@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Git Assistant</title>
+    <link rel="stylesheet" href="styles.css" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#128296;</text></svg>"
+    />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">git</span>
+        <div>
+          <h1>Git Assistant</h1>
+          <p class="subtitle">RAG sobre la documentación del repo · Databricks Model Serving</p>
+        </div>
+      </div>
+      <span class="pill" id="endpoint-pill">endpoint: …</span>
+    </header>
+
+    <main class="page">
+      <section class="ask-card">
+        <h2>Preguntá algo de Git</h2>
+        <p class="hint">
+          Cada pregunta es independiente: el agente no recuerda la anterior, así que la
+          respuesta reemplaza a la que estabas viendo.
+        </p>
+
+        <form id="ask" class="ask">
+          <label class="sr-only" for="question">Pregunta</label>
+          <textarea
+            id="question"
+            name="question"
+            rows="3"
+            maxlength="6000"
+            placeholder="Ej: ¿cómo deshago el último commit sin perder los cambios?"
+            autocomplete="off"
+            required
+          ></textarea>
+          <div class="ask-actions">
+            <span class="counter" id="counter">0 / 6000</span>
+            <button type="submit" id="submit">Preguntar</button>
+          </div>
+        </form>
+
+        <div class="examples">
+          <button type="button" class="example">¿Cómo resuelvo un conflicto de merge?</button>
+          <button type="button" class="example">¿Cómo deshago el último commit sin perder cambios?</button>
+          <button type="button" class="example">¿Cuándo conviene merge y cuándo rebase?</button>
+          <button type="button" class="example">¿Cómo configuro SSH con más de una cuenta?</button>
+        </div>
+      </section>
+
+      <section id="answer" class="answer-card" hidden>
+        <div class="answer-head">
+          <span class="badge">Respuesta</span>
+          <span class="meta" id="answer-meta"></span>
+        </div>
+        <div id="answer-body" class="answer-body" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <p class="footnote">
+      Las preguntas pasan por el proxy local y quedan registradas en la inference table del
+      endpoint. El token nunca llega al navegador.
+    </p>
+
+    <script src="app.js" type="module"></script>
+  </body>
+</html>

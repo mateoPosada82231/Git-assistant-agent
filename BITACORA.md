@@ -5,7 +5,7 @@
 **Repositorio:** `bootcamp-IA`
 **Rama:** `main`
 **Última actualización:** 2026-12-07
-**Estado:** Fases 1 (RAG), 2 (AI Agents) y 3 (Evaluación) completadas. Fase 4 (Despliegue y monitoreo) implementada, pendiente de ejecución en Databricks.
+**Estado:** Fases 1 (RAG), 2 (AI Agents) y 3 (Evaluación) completadas. Fase 4 desplegada: el endpoint `git_agent_endpoint` responde, pero este workspace no habilita inference tables para endpoints de agente, así que `4.2` queda sin datos. Front de consumo implementado en `front/`.
 
 ---
 
@@ -200,6 +200,19 @@ Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de l
 - Escribe en streaming (`trigger(availableNow=True)`) a la tabla **`git_agent_processed_inferences`**, con checkpoint en `{project.cache_volume}/git_agent_processed_inferences`.
 - Antes de escribir descarta las columnas de metadatos del payload, pero solo las que existen en la tabla real: las inference tables legacy y las de AI Gateway usan nombres distintos (`date`/`timestamp_ms` vs. `request_date`/`request_time`/`requester`).
 
+### 8.3 Front de consumo (`front/`)
+
+- Interfaz de **una sola pregunta**: un campo de entrada y un panel de respuesta que se reemplaza con la siguiente. No hay chat ni hilo.
+- El agente es **stateless**: en `2- AI Agents/agent.py` el `session_id` solo alimenta `mlflow.trace.session`; no hay checkpointer ni memoria. Mandar historial desde el front simularía un hilo que el servidor no mantiene.
+- Un proxy en Node (`server.js`) sirve el front estático y reenvía `POST /api/ask` a `POST /serving-endpoints/git_agent_endpoint/invocations` con `{"input": [{"role": "user", "content": ...}]}`.
+- El token vive en `front/.env` (gitignored) y nunca llega al navegador; `env.example` es la plantilla.
+- El front y el proxy comparten origen (`npm start` sirve ambos), así que no hay CORS y el navegador nunca ve credenciales.
+- **También corre como Databricks App** (`front/app.yaml`): el runtime inyecta `DATABRICKS_HOST`, `PORT` y las credenciales del service principal de la app, y `server.js` las canjea por un token OAuth M2M (scope `all-apis`) que cachea hasta que expira. En ese modo no hay ningún secreto en el repo ni en `.env`.
+- Paleta: fondo gris oscuro (`#1f2227`), superficies `#272b31` y naranja de Git (`#f05033`) como color principal.
+- La respuesta se renderiza con un parser propio (code fences, código inline, negritas) que escapa el HTML antes de formatear.
+- `README.md` y `front/README.md` documentan variables, endpoints del proxy, límites (una pregunta de hasta 6000 caracteres, 12 requests por minuto por IP) y el despliegue paso a paso.
+- Verificación sin Databricks: `npm test` corre 24 tests — renderer (escape de HTML antes de formatear), proxy contra un mock local (un único turno con `Bearer`, validación, `400`, JSON roto, `401` → `502`, `429` → `503`, timeout → `504`) y el canje de credenciales del service principal (token OAuth, cache, que ni el secreto ni el token toquen los logs, y que un token endpoint inalcanzable dé `502` de autenticación en lugar de un falso timeout).
+
 ---
 
 ## 9. Decisiones de diseño
@@ -221,6 +234,11 @@ Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de l
 15. **Endpoint configurado con `ServedEntityInput`:** `4.1` usa `served_entities` tipados en lugar de `served_models` + `from_dict`, porque `served_models` está deprecado en la API de Serving. La captura de payloads se habilita después, con `put_ai_gateway`, porque las inference tables solo se configuran sobre un endpoint existente.
 16. **Metadatos del payload tolerantes al tipo de tabla:** `4.2` descarta solo las columnas de metadatos que existen, porque el material del curso asumía una única variante de inference table y el `drop` de una columna inexistente aborta el notebook.
 17. **Guarda de primera ejecución:** `4.1` y `4.2` verifican con `spark.catalog.tableExists` que la inference table ya exista antes de mostrarla, para que la primera corrida no falle mientras el endpoint todavía no registró tráfico.
+18. **Inference tables no garantizadas por workspace:** `put_ai_gateway` puede devolver `NotFound: Inference table is not currently supported for this endpoint type in this workspace`. Como el endpoint ya está sirviendo en ese punto, `4.1` captura el error, avisa y deja `inference_table_name = None` en lugar de abortar el notebook.
+19. **Front con proxy propio:** el navegador no puede llamar a Databricks (sin CORS) y un token en el JS queda expuesto, así que `front/` sirve la interfaz y hace el reenvío desde Node. Con PAT no hay scopes; con OAuth de service principal se pide `all-apis` (el scope que documenta Databricks para tokens de workspace, y el que trae el secreto que inyecta el runtime de Apps). El límite real es el permiso `CAN QUERY` sobre el endpoint, no el scope.
+20. **Interfaz de una sola pregunta, sin historial:** el endpoint no guarda estado de conversación (el `session_id` solo etiqueta el trace), así que la UI muestra una pregunta y una respuesta que se reemplaza. Se descartó la UI tipo chat y el `custom_inputs.session_id` para no simular un hilo inexistente.
+21. **Paleta oscura con naranja de Git:** fondo gris oscuro `#1f2227`, superficies `#272b31` y `#f05033` como color principal, para alinear la interfaz con la identidad de Git sin volver al negro del editor.
+22. **El front se despliega como Databricks App, no en Vercel/Netlify:** el límite de 60 s de las funciones síncronas de Netlify no aguanta el cold start de ~1 min del endpoint, y Vercel obliga a reescribir el proxy como handler y a mover el rate limit a un KV. Una app corre dentro del workspace, mantiene el proceso vivo (el rate limit en memoria sigue sirviendo), comparte origen con su propia API y no necesita ningún secreto: el runtime inyecta las credenciales del service principal y el proxy las canjea por un token OAuth. Costo: límites de Free Edition (3 apps, auto-stop a las 24 h) y que el tráfico queda atribuido al service principal de la app, no al usuario.
 
 ---
 
@@ -249,6 +267,8 @@ Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de l
 | Tokens con valores nulos | `tiktoken` falla con `None` | `fillna("")` en los pandas UDF |
 | `drop` de metadatos con nombres de otra variante de inference table | El curso asumía las columnas de una sola variante | Se descartan solo las columnas presentes en la tabla real |
 | `display` de la inference table antes de que exista | El endpoint todavía no había registrado tráfico | Guarda con `spark.catalog.tableExists` y mensaje de espera |
+| `NotFound: Inference table is not currently supported for this endpoint type in this workspace` | El workspace no habilita inference tables para endpoints de agente | `4.1` captura el error y sigue; el endpoint responde pero `4.2` no tiene payloads |
+| Front web bloqueado por CORS y token expuesto | Databricks no habilita CORS y el token quedaría en el JS | Proxy Node: el navegador habla con el proxy y el token vive en `front/.env` |
 
 ---
 
@@ -264,10 +284,13 @@ Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de l
 - [x] Cierre de Fase 3: evaluación con `mlflow.genai.evaluate` y guidelines de Git.
 - [x] `README.md` actualizado con arquitectura, dataset y guía de ejecución.
 - [x] Fase 4 implementada: `4.1` (endpoint + inference table) y `4.2` (monitoreo en streaming).
+- [x] Endpoint `git_agent_endpoint` desplegado y respondiendo consultas de Git vía `ai_query`.
+- [x] Front de consumo (`front/`) con proxy Node, `.env` para el token y verificación local con un mock.
 
 ### Pendiente
 
-- [ ] Ejecutar `4.1` y `4.2` en Databricks y documentar evidencias (endpoint, payloads, tabla procesada).
+- [ ] Captura de payloads: este workspace rechaza inference tables para endpoints de agente, así que `4.2` no tiene datos. Requiere otro workspace o una tabla de payloads propia.
+- [ ] Correr el front contra el endpoint real con un token válido y documentar la evidencia.
 - [ ] Ejecución end-to-end documentada con evidencias (capturas/tablas).
 - [ ] Entrega final.
 
