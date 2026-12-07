@@ -42,9 +42,10 @@ print(f"Latest registered version: {latest_model_version}")
 
 # MAGIC %md
 # MAGIC ## Create the serving endpoint
-# MAGIC The endpoint uses `scale_to_zero_enabled` to reduce cost when idle and
-# MAGIC `auto_capture_config` to write an inference payload table named
-# MAGIC `<endpoint_name>_payload` in the project schema.
+# MAGIC The endpoint uses `scale_to_zero_enabled` to reduce cost when idle. Inference tables
+# MAGIC are enabled through AI Gateway, which writes a payload table named
+# MAGIC `<table_name_prefix>_payload` in the project schema. The legacy `auto_capture_config`
+# MAGIC is rejected by the platform (`Legacy inference tables have been deprecated`).
 
 # COMMAND ----------
 
@@ -53,7 +54,7 @@ from datetime import timedelta
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import ResourceDoesNotExist
 from databricks.sdk.service.serving import (
-    AutoCaptureConfigInput,
+    AiGatewayInferenceTableConfig,
     EndpointCoreConfigInput,
     ServedEntityInput,
 )
@@ -69,13 +70,6 @@ served_entities = [
     )
 ]
 
-auto_capture_config = AutoCaptureConfigInput(
-    catalog_name=project.catalog,
-    schema_name=project.schema,
-    table_name_prefix=serving_endpoint_name,
-    enabled=True,
-)
-
 w = WorkspaceClient()
 
 try:
@@ -84,7 +78,6 @@ try:
     w.serving_endpoints.update_config_and_wait(
         name=serving_endpoint_name,
         served_entities=served_entities,
-        auto_capture_config=auto_capture_config,
         timeout=timedelta(minutes=40),
     )
 except ResourceDoesNotExist:
@@ -94,10 +87,21 @@ except ResourceDoesNotExist:
         config=EndpointCoreConfigInput(
             name=serving_endpoint_name,
             served_entities=served_entities,
-            auto_capture_config=auto_capture_config,
         ),
         timeout=timedelta(minutes=40),
     )
+
+# Inference tables can only be enabled once the endpoint exists. Running this after the
+# endpoint is ready also makes the notebook safe to re-run.
+w.serving_endpoints.put_ai_gateway(
+    name=serving_endpoint_name,
+    inference_table_config=AiGatewayInferenceTableConfig(
+        catalog_name=project.catalog,
+        schema_name=project.schema,
+        table_name_prefix=serving_endpoint_name,
+        enabled=True,
+    ),
+)
 
 inference_table_name = f"{project.catalog}.{project.schema}.{serving_endpoint_name}_payload"
 print(f"Serving {model_fullname} (v{latest_model_version}) at '{serving_endpoint_name}'")

@@ -184,8 +184,8 @@ Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de l
 - Crea (o actualiza si ya existe) el endpoint **`git_agent_endpoint`** con `WorkspaceClient.serving_endpoints`:
   - `scale_to_zero_enabled = True`,
   - `workload_size = "Small"`,
-  - `auto_capture_config` habilitado sobre `project.catalog` / `project.schema`.
-  - Configuración armada con `ServedEntityInput` / `AutoCaptureConfigInput` (API vigente, en lugar del `served_models` deprecado).
+  - configuración armada con `ServedEntityInput` (en lugar del `served_models` deprecado).
+- Habilita las inference tables de **AI Gateway** con `put_ai_gateway` sobre `project.catalog` / `project.schema` (prefijo `git_agent_endpoint`). El `auto_capture_config` legacy ya no se puede usar: la plataforma lo rechaza con `Legacy inference tables have been deprecated`.
 - El endpoint genera la inference table **`git_agent_endpoint_payload`**.
 - Consulta de prueba con `ai_query` sobre un `VALUES` de preguntas de Git, como reemplazo de la tabla de tickets del curso.
 - La última celda solo muestra la tabla si ya existe; la inference table aparece después de la primera request y el log puede tardar hasta una hora.
@@ -215,10 +215,10 @@ Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de l
 9. **`@mlflow.trace` explícito en los wrappers:** el autotraceo de `ResponsesAgent` hace que MLflow no envuelva el `predict_fn` durante `evaluate`, así que la raíz del trace no llevaba los datos de la fila.
 10. **Alias `challenger` registrado en `3.1`:** `2.4` solo hace `register_model`; sin `set_registered_model_alias`, `models:/...@challenger` no resuelve.
 11. **Endpoint dedicado de Fase 4:** `2.4` despliega la línea base con `agents.deploy`; `4.1` promueve la última versión registrada a un endpoint propio (`git_agent_endpoint`) para separar el despliegue operativo del notebook de autoría.
-12. **Inference table por configuración explícita:** el endpoint se crea con `auto_capture_config` (prefijo `git_agent_endpoint`), de modo que `4.2` tenga una tabla de payloads estable (`git_agent_endpoint_payload`) sin depender de la UI.
+12. **Inference tables por AI Gateway:** el endpoint habilita la captura con `put_ai_gateway` + `AiGatewayInferenceTableConfig` (prefijo `git_agent_endpoint`), porque `auto_capture_config` (inference tables legacy) está deprecado y la API exige `enabled=false`. Así `4.2` tiene una tabla de payloads estable (`git_agent_endpoint_payload`).
 13. **Requests de prueba sin tabla de tickets:** el proyecto no tiene un sistema externo de tickets, así que `4.1` consulta un `VALUES` con preguntas de Git. En producción, la aplicación que use el endpoint genera el tráfico real.
 14. **Versión dinámica del modelo:** `4.1` toma `max(version)` del modelo registrado para que el notebook siga funcionando después de re-registrar `git_agent` en `2.4`.
-15. **Endpoint configurado con `ServedEntityInput`:** `4.1` usa `served_entities` y `AutoCaptureConfigInput` tipados en lugar de `served_models` + `from_dict`, porque `served_models` está deprecado en la API de Serving.
+15. **Endpoint configurado con `ServedEntityInput`:** `4.1` usa `served_entities` tipados en lugar de `served_models` + `from_dict`, porque `served_models` está deprecado en la API de Serving. La captura de payloads se habilita después, con `put_ai_gateway`, porque las inference tables solo se configuran sobre un endpoint existente.
 16. **Metadatos del payload tolerantes al tipo de tabla:** `4.2` descarta solo las columnas de metadatos que existen, porque el material del curso asumía una única variante de inference table y el `drop` de una columna inexistente aborta el notebook.
 17. **Guarda de primera ejecución:** `4.1` y `4.2` verifican con `spark.catalog.tableExists` que la inference table ya exista antes de mostrarla, para que la primera corrida no falle mientras el endpoint todavía no registró tráfico.
 
@@ -243,7 +243,8 @@ Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de l
 | Referencias de teléfonos en Fase 4 | Material original del curso (`dphone_endpoint`, `dphone_agent`, `customer_support_tickets`) | Renombrados a `git_agent_endpoint`, `git_agent`, preguntas Git inline |
 | `Lab_Setup_04` inexistente | El material original traía un setup propio de la fase 4 | `%run ../Includes/Lab_Setup` y `project` en ambos notebooks |
 | Endpoint no re-ejecutable | `create_and_wait` falla si el endpoint ya existe | `get` + `update_config_and_wait`, o `create_and_wait` si no existe |
-| Inference table inexistente | El curso asumía `dphone_inference_payload` ya creada | `auto_capture_config` habilitado en el endpoint |
+| Inference table inexistente | El curso asumía `dphone_inference_payload` ya creada | Inference tables habilitadas por API sobre el endpoint |
+| `InvalidParameterValue: Legacy inference tables have been deprecated` | `auto_capture_config` ya no admite `enabled=true` | Se reemplazó por AI Gateway (`put_ai_gateway` + `AiGatewayInferenceTableConfig`) |
 | `status_code` comparado como string | Tipo de columna distinto entre payloads | Cast explícito a string antes de comparar con `"200"` |
 | Tokens con valores nulos | `tiktoken` falla con `None` | `fillna("")` en los pandas UDF |
 | `drop` de metadatos con nombres de otra variante de inference table | El curso asumía las columnas de una sola variante | Se descartan solo las columnas presentes en la tabla real |
