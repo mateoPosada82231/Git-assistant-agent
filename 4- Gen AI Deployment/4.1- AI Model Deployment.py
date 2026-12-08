@@ -129,20 +129,34 @@ print(f"Serving {model_fullname} (v{latest_model_version}) at '{serving_endpoint
 # MAGIC The project has no external ticketing system, so this notebook uses a small set of
 # MAGIC example Git questions as the incoming requests. Real traffic would come from the
 # MAGIC application that calls the endpoint.
+# MAGIC
+# MAGIC The request goes through the Responses client instead of `ai_query`. The agent answers with
+# MAGIC the OpenAI Responses shape (tool calls plus the final message), and `ai_query` parses that
+# MAGIC shape with its own rules, which reject this response with
+# MAGIC `Invalid response format in ResponseAgent remote response`. The Responses client is the
+# MAGIC documented way to query a `ResponsesAgent` and the same path the application uses.
 
 # COMMAND ----------
 
-# MAGIC %sql
-# MAGIC WITH git_requests (id, description, status) AS (
-# MAGIC   VALUES
-# MAGIC     (1, 'How do I resolve a merge conflict?', 'open'),
-# MAGIC     (2, 'How do I undo the last commit but keep the changes?', 'open'),
-# MAGIC     (3, 'What is the difference between git merge and git rebase?', 'open')
-# MAGIC )
-# MAGIC SELECT description,
-# MAGIC        ai_query(endpoint => 'git_agent_endpoint', request => description) AS response
-# MAGIC FROM git_requests
-# MAGIC WHERE status = 'open'
+from databricks_openai import DatabricksOpenAI
+
+questions = [
+    "How do I resolve a merge conflict?",
+    "How do I undo the last commit but keep the changes?",
+    "What is the difference between git merge and git rebase?",
+]
+
+client = DatabricksOpenAI()
+
+rows = []
+for question in questions:
+    response = client.responses.create(
+        model=serving_endpoint_name,
+        input=[{"role": "user", "content": question}],
+    )
+    rows.append((question, response.output_text))
+
+display(spark.createDataFrame(rows, "question string, answer string"))
 
 # COMMAND ----------
 

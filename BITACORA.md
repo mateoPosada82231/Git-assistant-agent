@@ -76,6 +76,7 @@ Corre de dos maneras con el mismo código. Local, con un PAT en `.env`. Y como D
 | Inference table rechazada por el workspace | No es un bug nuestro: se captura y el monitoreo queda sin datos |
 | Build de la app: `Error installing packages` | Un BOM al inicio de `package.json`. Node lo tolera, npm no |
 | El agente contestaba `Max iterations reached. Stopping.` | El loop ejecutaba una sola herramienta por turno; ver abajo |
+| `ai_query` contra el endpoint: `Invalid response format in ResponseAgent remote response` | El agente devuelve ítems de tool-calling dentro de `output`, que el parser de `ai_query` no acepta. La celda de `4.1` consulta con el cliente de Responses, que es el camino documentado para un `ResponsesAgent` |
 
 El de las iteraciones merece una línea aparte, porque no fue un typo. El loop miraba `messages[-1]` para decidir qué hacer, pero el agregador de MLflow appendea primero el texto del asistente y **después** cada `function_call` del turno. Con texto más dos herramientas —el caso normal— solo se ejecutaba la última, las demás quedaban sin respuesta, el modelo las volvía a pedir y a las diez vueltas aparecía el mensaje. Ahora el loop ejecuta todas las llamadas nuevas del turno y termina cuando una vuelta no trae ninguna; `max_iter` pasó a contar turnos del modelo en vez de pasos de control.
 
