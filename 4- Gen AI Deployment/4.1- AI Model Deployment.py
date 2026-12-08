@@ -138,25 +138,36 @@ print(f"Serving {model_fullname} (v{latest_model_version}) at '{serving_endpoint
 
 # COMMAND ----------
 
-from databricks_openai import DatabricksOpenAI
-
-questions = [
-    "How do I resolve a merge conflict?",
-    "How do I undo the last commit but keep the changes?",
-    "What is the difference between git merge and git rebase?",
-]
-
-client = DatabricksOpenAI()
-
-rows = []
-for question in questions:
-    response = client.responses.create(
-        model=serving_endpoint_name,
-        input=[{"role": "user", "content": question}],
-    )
-    rows.append((question, response.output_text))
-
-display(spark.createDataFrame(rows, "question string, answer string"))
+# MAGIC %pip install databricks-openai
+# MAGIC
+# MAGIC # The `databricks` namespace package was imported earlier in this session, so its
+# MAGIC # search path must be refreshed for subpackages installed above to be importable.
+# MAGIC import importlib, pkgutil, sys
+# MAGIC
+# MAGIC _databricks = sys.modules.get("databricks")
+# MAGIC if _databricks is not None:
+# MAGIC     _databricks.__path__ = list(pkgutil.extend_path(_databricks.__path__, "databricks"))
+# MAGIC importlib.invalidate_caches()
+# MAGIC
+# MAGIC from databricks_openai import DatabricksOpenAI
+# MAGIC
+# MAGIC questions = [
+# MAGIC     "How do I resolve a merge conflict?",
+# MAGIC     "How do I undo the last commit but keep the changes?",
+# MAGIC     "What is the difference between git merge and git rebase?",
+# MAGIC ]
+# MAGIC
+# MAGIC client = DatabricksOpenAI()
+# MAGIC
+# MAGIC rows = []
+# MAGIC for question in questions:
+# MAGIC     response = client.responses.create(
+# MAGIC         model=serving_endpoint_name,
+# MAGIC         input=[{"role": "user", "content": question}],
+# MAGIC     )
+# MAGIC     rows.append((question, response.output_text))
+# MAGIC
+# MAGIC display(spark.createDataFrame(rows, "question string, answer string"))
 
 # COMMAND ----------
 
