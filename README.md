@@ -53,16 +53,19 @@ Infraestructura común: `Includes/Lab_Setup.ipynb` define `ProjectSetup`, que fi
 │   └── 1.2- Creating Vector Search.py
 ├── 2- AI Agents/
 │   ├── 2.3- Agents with UC Functions.py
-│   └── 2.4- driver (git_agent).py
+│   ├── 2.4- driver (git_agent).py     # Pruebas, logging, registro y despliegue
+│   └── agent.py                       # Implementación del agente (predict / predict_stream)
 ├── 3- Gen AI Evaluation/
 │   └── 3.1- Evaluation Techniques.py
 ├── 4- Gen AI Deployment/
 │   ├── 4.1- AI Model Deployment.py
 │   └── 4.2- Online Monitoring.py
-├── front/                           # Chat web + proxy para consumir el endpoint
+├── front/                           # Interfaz de una pregunta + proxy del endpoint
 │   ├── public/                      # HTML/CSS/JS sin build step
-│   ├── server.js                    # Proxy Node (el token vive acá, no en el browser)
+│   ├── server.js                    # Proxy Node (la credencial vive acá, nunca en el navegador)
+│   ├── app.yaml                     # Arranque y health check como Databricks App
 │   ├── env.example                  # Plantilla; copiar a .env (gitignored)
+│   ├── test/                        # 24 tests con node --test
 │   └── README.md
 ├── dataset/                         # Base de conocimiento (documentación Git)
 ├── BITACORA.md                      # Bitácora del proyecto
@@ -145,15 +148,15 @@ Total: 13 archivos.
 4. **Fase 3 — Evaluación** (requiere el agente registrado en 2.4): `3.1- Evaluation Techniques.py` → run de `mlflow.genai.evaluate` con scorers de guidelines y de recuperación.
 5. **Fase 4 — Despliegue y monitoreo** (requiere `git_agent` registrado y el índice `git_vs_index`):
    1. `4.1- AI Model Deployment.py` → endpoint `git_agent_endpoint` con inference table y consultas de prueba con `ai_query`.
-   2. `4.2- Online Monitoring.py` → tabla `git_agent_processed_inferences` con tokens y toxicidad calculados sobre los payloads registrados.
+   2. `4.2- Online Monitoring.py` → tabla `git_agent_processed_inferences` con tokens y toxicidad calculados sobre los payloads registrados (requiere que el workspace permita inference tables para endpoints de agente).
 
 ---
 
 ## Front de consumo
 
 `front/` es una interfaz de una sola pregunta para consumir `git_agent_endpoint`. Un proxy en
-Node sirve el front y guarda el token en el servidor: el navegador nunca lo ve y no hay CORS
-de por medio.
+Node sirve el front y guarda la credencial en el servidor: el navegador nunca la ve y no hay
+CORS de por medio.
 
 Cada pregunta es independiente. El endpoint es stateless (`session_id` solo etiqueta el trace
 de MLflow), así que no hay hilo de conversación: la respuesta nueva reemplaza a la anterior.
@@ -165,8 +168,8 @@ npm install
 npm start                     # http://localhost:3000
 ```
 
-El token va únicamente en `front/.env` (gitignored). Detalle de variables, endpoints del
-proxy y decisiones en [`front/README.md`](front/README.md).
+El token va únicamente en `front/.env` cuando corre local (gitignored). Detalle de variables,
+endpoints del proxy y decisiones en [`front/README.md`](front/README.md).
 
 ### Despliegue como Databricks App
 
@@ -179,6 +182,12 @@ expira. El service principal necesita `CAN QUERY` sobre `git_agent_endpoint`.
 Se despliega desde **Databricks Apps → Create app → From Git**, apuntando a este repo con
 **Source code path** `front`. Pasos detallados, límites de Free Edition y troubleshooting en
 [`front/README.md`](front/README.md#despliegue-como-databricks-app).
+
+Las Databricks Apps **no pueden hacerse públicas**: no hay acceso anónimo ni forma de saltear
+el SSO. Todo usuario se autentica contra el workspace, y para que alguien más la abra hay que
+darle `CAN USE` sobre la app (o elegir "Anyone in my organization can use" en sus permisos).
+No necesita permiso sobre el endpoint ni sobre Unity Catalog: el proxy consulta con la
+identidad de la app.
 
 ---
 
@@ -194,9 +203,9 @@ Se despliega desde **Databricks Apps → Create app → From Git**, apuntando a 
 | `get_current_user` | Función UC | Devuelve el usuario de la sesión |
 | `build_reference` | Función UC (Python) | Arma una referencia corta de un chunk |
 | `git_agent` | Modelo UC | Agente tool-calling registrado y desplegable |
-| `git_agent_endpoint` | Endpoint de Model Serving | Endpoint dedicado del agente, con scale-to-zero e inference table |
-| `git_agent_endpoint_payload` | Tabla Delta | Payloads crudos de request/response registrados por el endpoint |
-| `git_agent_processed_inferences` | Tabla Delta | Inferencias desempaquetadas con conteo de tokens y toxicidad |
+| `git_agent_endpoint` | Endpoint de Model Serving | Endpoint dedicado del agente, con scale-to-zero |
+| `git_agent_endpoint_payload` | Tabla Delta | Payloads crudos de request/response. No existe en este workspace: el endpoint rechaza inference tables |
+| `git_agent_processed_inferences` | Tabla Delta | Inferencias desempaquetadas con conteo de tokens y toxicidad. Queda vacía mientras no haya payloads |
 
 ---
 
@@ -208,8 +217,8 @@ Se despliega desde **Databricks Apps → Create app → From Git**, apuntando a 
 | 2 — AI Agents (Funciones UC + agente tool-calling) | Completada |
 | 3 — Evaluación (mlflow.genai.evaluate) | Completada |
 | 4 — Despliegue y monitoreo (Model Serving + inference tables) | Endpoint desplegado y respondiendo. El workspace rechaza inference tables para endpoints de agente, así que `4.2` queda sin datos. |
-| Front de consumo (una pregunta + proxy `front/`) | Implementado; verificado con un mock local |
-| Despliegue como Databricks App (`front/app.yaml`) | Preparado; requiere crear la app y darle `CAN QUERY` sobre el endpoint |
+| Front de consumo (una pregunta + proxy `front/`) | Implementado; verificado localmente contra un mock |
+| Despliegue como Databricks App (`front/app.yaml` + auth por service principal) | Configurado; pendiente confirmar el primer deploy exitoso y el `CAN QUERY` del service principal |
 
 El detalle de decisiones, problemas y evidencias está en [`BITACORA.md`](BITACORA.md).
 

@@ -1,307 +1,100 @@
-# Bitácora del Proyecto — Git Assistant Agent
+# Bitácora — Git Assistant Agent
 
-**Proyecto:** Asistente RAG sobre documentación de Git
-**Entorno:** Databricks (Unity Catalog + Delta Lake + Vector Search + MLflow)
-**Repositorio:** `bootcamp-IA`
-**Rama:** `main`
-**Última actualización:** 2026-12-07
-**Estado:** Fases 1 (RAG), 2 (AI Agents) y 3 (Evaluación) completadas. Fase 4 desplegada: el endpoint `git_agent_endpoint` responde, pero este workspace no habilita inference tables para endpoints de agente, así que `4.2` queda sin datos. Front de consumo implementado en `front/`.
+**Entorno:** Databricks · Unity Catalog, Delta Lake, Vector Search, MLflow
+**Repositorio:** `bootcamp-IA`, rama `main`
+**Última actualización:** 2026-12-08
 
----
-
-## 1. Objetivo
-
-Construir un asistente capaz de responder preguntas sobre Git usando como base de conocimiento un dataset propio de documentación (guías, matrices de situaciones y troubleshooting). El proyecto recorre el ciclo completo en Databricks:
-
-1. Ingesta de documentos a un volumen de Unity Catalog.
-2. Pipeline Medallion (Bronze → Silver → Gold) hasta chunks listos para búsqueda.
-3. Índice de Vector Search para recuperación semántica.
-4. Funciones de Unity Catalog y agente tool-calling registrado y desplegable.
+Las cuatro fases corren en Databricks y el endpoint `git_agent_endpoint` responde consultas de Git. Quedan dos límites que no dependen del código: este workspace rechaza las inference tables para endpoints de agente —así que `4.2` funciona pero no tiene datos para leer— y ninguna Databricks App puede abrirse sin que el usuario se autentique.
 
 ---
 
-## 2. Alcance de esta bitácora
+## De dónde salió
 
-Esta bitácora cubre lo trabajado hasta el momento:
+El material de partida era un curso sobre asistentes RAG con ejemplos de teléfonos. De ahí quedaron la forma del pipeline y nada más: el dominio se reemplazó completo por documentación de Git, incluidas las tablas, el índice, las funciones, el modelo y el endpoint. Arrastrar restos del curso fue, durante buena parte del trabajo, la causa más repetida de errores.
 
-- **Fase 1 — RAG:** preparación de datos y creación del índice vectorial.
-- **Fase 2 — AI Agents:** funciones UC y agente tool-calling.
-- **Fase 3 — Evaluación:** evaluación con `mlflow.genai.evaluate`, guidelines y scorers de recuperación.
-- **Fase 4 — Despliegue y monitoreo:** endpoint dedicado en Model Serving, inference tables y monitoreo en línea de tokens y toxicidad.
+Lo que sí se conservó es la idea de un schema único, `git-assistnat-agent`, donde conviven tablas, funciones, caché y checkpoints. Como el nombre lleva guiones, todo identificador SQL necesita backticks; olvidarlo rompe notebooks de a uno por vez y no siempre en la celda que uno está mirando.
 
----
+## Fase 1 — RAG
 
-## 3. Dataset
+Bronze lee las tres carpetas del dataset con `binaryfile` y agrega `ingestion_time`. Se decidió leer las tres y no solo las guías para que el índice cubriera también el recetario de situaciones y el troubleshooting.
 
-El dataset vive en el volumen:
+Silver decodifica los `.md` y `.txt` directo a UTF-8, sin LLM: son texto plano y `ai_parse_document` no aporta nada ahí. El único archivo que pasa por un modelo es el CSV de errores, que se convierte a tabla markdown con `ai_query` sobre `databricks-gpt-oss-20b`.
 
-```
-/Volumes/workspace/git-assistnat-agent/dataset
-```
+Gold hace el chunking con `RecursiveCharacterTextSplitter` (`chunk_size=1500`, `chunk_overlap=150`) dentro de un `pandas_udf` + `explode`, respetando los separadores `== page ==` para no cortar los documentos donde no corresponde. Cada chunk sale con un `id` de `monotonically_increasing_id()`.
 
-| Carpeta | Contenido | Formato |
-|---|---|---|
-| `guias/` | 11 documentos de guías de Git (comandos, ramas, commits, SSH, tags, PRs, conflictos, seguridad, stash, aliases) | `.md` y `.txt` |
-| `matrices/` | Recetario de situaciones comunes de Git | `.md` |
-| `troubleshooting/` | Errores de terminal y sus soluciones | `.csv` |
+El índice `git_vs_index` es Delta Sync sobre `gold_docs_chunked` (`TRIGGERED`), con embeddings de `databricks-gte-large-en`. El notebook deja probadas las cuatro formas de búsqueda —semántica, full-text, híbrida y con filtro por `path`— más un reranking con `flashrank`. Habilitar Change Data Feed en la tabla gold es requisito para que el índice se sincronice, y es el paso que uno olvida cuando rehace el pipeline de cero.
 
-Total: 13 archivos.
+## Fase 2 — Agentes
 
----
+Las tres funciones UC (`search_git_docs`, `get_current_user`, `build_reference`) resuelven la parte determinística; el agente solo decide cuándo llamarlas. `git_agent` es un `ToolCallingAgent` sobre `databricks-gpt-oss-120b` que combina esas funciones con un `VectorSearchRetrieverTool` sobre el índice, y se expone como `mlflow.pyfunc.ResponsesAgent`.
 
-## 4. Arquitectura del pipeline
+El notebook incluye pruebas de `predict` y `predict_stream`, el logging del modelo, una validación previa al despliegue, el registro en Unity Catalog y el despliegue con `agents.deploy` y `scale_to_zero=True`.
 
-```
-Volumen UC (dataset)
-        │
-        ▼
-1.1A Bronze  →  bronze_docs_raw        (binario + ingestion_time)
-        │
-        ▼
-1.1B Silver  →  silver_docs_parsed     (texto plano; CSV → markdown)
-        │
-        ▼
-1.1C Gold    →  gold_docs_chunked      (chunks + id)
-        │
-        ▼
-1.2 Vector Search  →  git_vs_index     (Delta Sync Index + embeddings)
-        │
-        ▼
-2.3 UC Functions  →  search_git_docs, get_current_user, build_reference
-        │
-        ▼
-2.4 Agente tool-calling  →  git_agent  (MLflow + UC + Vector Search)
-        │
-        ▼
-4.1 Deployment  →  git_agent_endpoint  (Model Serving + inference table)
-        │
-        ▼
-4.2 Monitoring  →  git_agent_processed_inferences  (tokens + toxicidad)
-```
+## Fase 3 — Evaluación
 
-Infraestructura común: `Includes/Lab_Setup.ipynb` define `ProjectSetup`, que fija catálogo, schema, volumen del dataset, `_cache` y `_checkpoint`.
+`3.1` corre `mlflow.genai.evaluate` sobre preguntas de Git con hechos esperados, usando tres scorers de guidelines (formato, comandos, referencias) y los tres de recuperación (`RetrievalRelevance`, `RetrievalGroundedness`, `RetrievalSufficiency`).
 
----
+Dos cosas hubo que forzar para que la evaluación midiera algo. La primera: `ResponsesAgent` se auto-traza, y eso hace que MLflow no envuelva el wrapper durante `evaluate`, así que la raíz del trace llegaba sin los datos de la fila; se resolvió con un `@mlflow.trace` explícito en los dos wrappers. La segunda: los scorers de recuperación quedaban en null porque el agente no siempre emite un span `RETRIEVER`, así que `run_agent` consulta siempre el índice antes de llamar al agente. La corrida real puntúa en las seis dimensiones; en una pregunta los scorers de recuperación fallan porque el contexto no alcanzó, que es evaluación funcionando, no un defecto.
 
-## 5. Fase 1 — RAG
+El alias `challenger` se registra acá y no en `2.4`, porque `2.4` solo hace `register_model` y sin alias `models:/...@challenger` no resuelve.
 
-### 5.1 Bronze — `1.1A- Data Prep (Bronze).py`
+## Fase 4 — Despliegue y monitoreo
 
-- Lee las tres carpetas del dataset (`guias`, `matrices`, `troubleshooting`) con `spark.read.format("binaryfile")`.
-- Agrega `ingestion_time` con `current_timestamp()`.
-- Persiste en la tabla **`bronze_docs_raw`**.
+`4.1` toma la última versión registrada del modelo con `MlflowClient` en vez de hardcodear un número, y crea o actualiza `git_agent_endpoint` con `ServedEntityInput` —`served_models` está deprecado— con `scale_to_zero_enabled=True` y `workload_size="Small"`. Ser re-ejecutable importa: `create_and_wait` falla si el endpoint ya existe, así que se consulta primero y se usa `update_config_and_wait` cuando corresponde.
 
-Decisión: leer las tres carpetas en lugar de una sola, para que el índice cubra también matrices y troubleshooting.
+La captura de payloads necesitó dos intentos. El camino viejo, `auto_capture_config`, ya no se puede usar: la plataforma responde `Legacy inference tables have been deprecated`. La alternativa vigente es AI Gateway (`put_ai_gateway` + `AiGatewayInferenceTableConfig`), y solo se puede configurar sobre un endpoint que ya existe. Acá apareció el límite del workspace: la llamada devuelve `NotFound: Inference table is not currently supported for this endpoint type in this workspace`. Como en ese punto el endpoint ya está sirviendo, `4.1` captura el error, avisa y deja `inference_table_name = None`, en lugar de abortar un notebook que ya hizo lo importante.
 
-### 5.2 Silver — `1.1B- Data Prep (Silver).py`
+`4.2` lee esa tabla y calcula tokens con `tiktoken` y toxicidad con `evaluate`, escribiendo en streaming (`trigger(availableNow=True)`) a `git_agent_processed_inferences`. Tres detalles lo hacían fallar: los tokens vienen nulos y `tiktoken` no los tolera (`fillna("")` en el UDF), `status_code` no siempre es string (cast antes de comparar), y los metadatos del payload cambian de nombre según la variante de inference table, así que se descartan solo las columnas que existen. Además el nombre de la tabla lleva el schema con guiones: `spark.table` necesita backticks.
 
-- Los archivos `.md` y `.txt` ya son texto: se decodifican directamente con `decode(content, 'UTF-8')`, sin LLM.
-- El `.csv` se convierte a tabla markdown con `ai_query` usando el endpoint `databricks-gpt-oss-20b`.
-- Resultado: tabla **`silver_docs_parsed`** con `path` y `plain_text`.
-- Incluye una celda de verificación del CSV convertido.
+## El front
 
-Decisión: no usar `ai_parse_document` para markdown/texto, porque el dataset no son PDFs y el parseo estructurado no aporta valor.
+El navegador no puede llamar a Databricks —los endpoints no habilitan CORS— y un token en el JavaScript queda expuesto, así que `front/` sirve la interfaz y reenvía desde Node. El navegador solo habla con `/api/ask`, mismo origen, sin credenciales a la vista.
 
-### 5.3 Gold — `1.1C- Data Prep (Gold).py`
+La UI es de una sola pregunta, no un chat, y eso es una consecuencia del servidor: el agente es stateless (`session_id` solo etiqueta el trace de MLflow), así que guardar historial simularía un hilo que nadie mantiene. Cada respuesta reemplaza a la anterior.
 
-- Chunking con `RecursiveCharacterTextSplitter`:
-  - `chunk_size = 1500`
-  - `chunk_overlap = 150`
-  - separadores: `== page ==`, doble salto, salto, espacio y vacío.
-- Chunking distribuido con `pandas_udf` + `explode`.
-- Agrega `id` con `monotonically_increasing_id()`.
-- Persiste en la tabla **`gold_docs_chunked`** con `path`, `chunk` e `id`.
+Corre de dos maneras con el mismo código. Local, con un PAT en `.env`. Y como Databricks App, donde no hay token en ningún lado: el runtime inyecta `DATABRICKS_HOST`, `PORT` y las credenciales del service principal de la app, y el proxy las canjea por un token OAuth que cachea hasta que expira. El scope es `all-apis` y no uno más fino a propósito: el secreto lo emite el runtime, no nosotros, y pedir un scope que no tiene devuelve `invalid_scope` en cada request. El límite real es el permiso `CAN QUERY` sobre el endpoint.
 
-### 5.4 Vector Search — `1.2- Creating Vector Search.py`
+## Decisiones que vale la pena recordar
 
-- Endpoint: **`vs_endpoint`** (tipo `STANDARD`), creado si no existe.
-- Habilita Change Data Feed en `gold_docs_chunked`.
-- Índice Delta Sync: **`git_vs_index`**.
-  - `primary_key = "id"`
-  - `embedding_source_column = "chunk"`
-  - `embedding_model_endpoint_name = "databricks-gte-large-en"`
-  - `pipeline_type = "TRIGGERED"`
-- Pruebas incluidas:
-  - búsqueda semántica,
-  - búsqueda full-text,
-  - búsqueda híbrida,
-  - búsqueda con filtro por `path`,
-  - reranking con `flashrank`.
+- **Proxy propio en vez de llamar a Databricks desde el navegador.** Sin CORS y sin exponer el token, la única opción era mover la llamada al servidor.
+- **El front se despliega como Databricks App, no en Vercel ni Netlify.** Netlify rechaza el cold start de ~1 minuto (funciones síncronas de 60 s, no configurables); Vercel lo aguanta pero obliga a reescribir el proxy como handler y a mover el rate limit a un KV. La app corre dentro del workspace, mantiene el proceso vivo, comparte origen y no necesita secretos. El costo son los límites de Free Edition: tres apps, auto-stop a las 24 horas y tráfico atribuido al service principal, no al usuario.
+- **Una pregunta en vez de un chat.** Ya explicado: el agente no guarda estado.
+- **`4.1` captura el rechazo de inference tables en vez de fallar.** Un notebook que ya desplegó el endpoint no debería abortar por un extra opcional.
+- **Referencia forzada al índice en la evaluación.** Sin span `RETRIEVER` los scorers de recuperación no tienen qué medir.
+- **Versión dinámica del modelo.** `4.1` lee `max(version)`, así el notebook sigue sirviendo después de re-registrar `git_agent`.
+
+## Tropezones
+
+| Qué pasó | Por qué |
+|---|---|
+| SQL roto por el schema | `git-assistnat-agent` tiene guiones: backticks en todo identificador |
+| `%run ../Includes/Lab_Setup` no resolvía | Faltaba `Includes/`; se creó y se movió el notebook |
+| Trace de evaluación sin los datos de la fila | El auto-trace de `ResponsesAgent`; se agregó `@mlflow.trace` explícito |
+| Scorers de recuperación en null | El agente no siempre emite span `RETRIEVER`; se consulta el índice antes |
+| `models:/...@challenger` no resolvía | El alias nunca se registraba; se registra en `3.1` |
+| `Legacy inference tables have been deprecated` | `auto_capture_config` está muerto; se pasó a `put_ai_gateway` |
+| Inference table rechazada por el workspace | No es un bug nuestro: se captura y el monitoreo queda sin datos |
+| Build de la app: `Error installing packages` | Un BOM al inicio de `package.json`. Node lo tolera, npm no |
+
+El resto de los tropiezos tiene una sola causa: restos del curso. Tablas `raw/*.csv` inexistentes, descarga desde S3 de un dataset que ya estaba en el volumen, nombres de teléfonos en modelos e índices. Se fueron eliminando a medida que aparecían.
+
+## Estado
+
+Completado: pipeline Bronze → Silver → Gold, índice y sus pruebas, funciones UC, agente registrado y desplegado, evaluación con las seis métricas, Fase 4 con el endpoint respondiendo, y el front con 24 tests que no necesitan Databricks.
+
+Pendiente: la captura de payloads necesita un workspace que soporte inference tables para endpoints de agente (o una tabla propia); correr el front contra el endpoint real y guardar la evidencia; y confirmar el primer deploy exitoso de la app.
+
+Una última cosa para quien la reciba: las Databricks App no pueden hacerse públicas. Todo usuario se autentica contra el workspace, y para que otro la abra hace falta darle `CAN USE` sobre la app —no necesita permiso sobre el endpoint, porque el proxy usa la identidad de la app.
 
 ---
 
-## 6. Fase 2 — AI Agents
+## Hitos
 
-### 6.1 UC Functions — `2.3- Agents with UC Functions.py`
+El recorrido completo está en `git log`; estos son los commits que marcan cada etapa.
 
-Funciones creadas en `git-assistnat-agent`:
-
-| Función | Tipo | Descripción |
-|---|---|---|
-| `search_git_docs(search_term STRING)` | SQL | Busca chunks de la documentación Git por término y devuelve `path` y `chunk`. |
-| `get_current_user()` | SQL | Devuelve el usuario de la sesión. |
-| `build_reference(path, chunk)` | Python UC | Arma una referencia corta con el nombre de archivo y los primeros 200 caracteres del chunk. |
-
-Todas se apoyan en la tabla `gold_docs_chunked` y en `project.catalog` / `project.schema`.
-
-### 6.2 Agente tool-calling — `2.4- driver (git_agent).py`
-
-- Implementa un `ToolCallingAgent` basado en `mlflow.pyfunc.ResponsesAgent`.
-- Herramientas:
-  - funciones UC de `workspace.git-assistnat-agent.*`,
-  - `VectorSearchRetrieverTool` sobre `workspace.git-assistnat-agent.git_vs_index`.
-- LLM: `databricks-gpt-oss-120b`.
-- System prompt orientado a Git.
-- Incluye pruebas manuales (`predict` y `predict_stream`), logging del modelo, validación pre-despliegue, registro como **`git_agent`** y despliegue con `agents.deploy`.
-
-### 6.3 Registro y despliegue
-
-- Modelo registrado en Unity Catalog como `git_agent`.
-- Despliegue configurado con `scale_to_zero=True`.
-
----
-
-## 7. Fase 3 — Evaluación
-
-### 7.1 Notebook `3.1- Evaluation Techniques.py`
-
-- Carga `git_agent` (versión 1) y corre `mlflow.genai.evaluate` sobre un dataset de preguntas de Git con hechos esperados (`expected_facts` / `expected_response`).
-- Scorers: tres `Guidelines` (formato de respuesta, uso de comandos Git, referencias a la documentación) y tres de recuperación (`RetrievalRelevance`, `RetrievalGroundedness`, `RetrievalSufficiency`).
-- Última celda: registra el alias `challenger` y evalúa la versión 1 contra la versión más reciente.
-
-### 7.2 Resultado
-
-Ejecutado en Databricks: los seis scorers corren en todas las filas. En una de las preguntas los scorers de recuperación fallaron porque el contexto recuperado no fue suficiente para el juez; en el resto puntúan. Es el comportamiento esperado de la evaluación, no un defecto del notebook.
-
----
-
-## 8. Fase 4 — Despliegue y monitoreo en línea
-
-### 8.1 Notebook `4.1- AI Model Deployment.py`
-
-- Reutiliza `Includes/Lab_Setup.ipynb` como el resto del proyecto (`project` en lugar del `course` del material original).
-- Resuelve la última versión registrada de `git_agent` con `MlflowClient` en lugar de hardcodear un número de versión.
-- Crea (o actualiza si ya existe) el endpoint **`git_agent_endpoint`** con `WorkspaceClient.serving_endpoints`:
-  - `scale_to_zero_enabled = True`,
-  - `workload_size = "Small"`,
-  - configuración armada con `ServedEntityInput` (en lugar del `served_models` deprecado).
-- Habilita las inference tables de **AI Gateway** con `put_ai_gateway` sobre `project.catalog` / `project.schema` (prefijo `git_agent_endpoint`). El `auto_capture_config` legacy ya no se puede usar: la plataforma lo rechaza con `Legacy inference tables have been deprecated`.
-- El endpoint genera la inference table **`git_agent_endpoint_payload`**.
-- Consulta de prueba con `ai_query` sobre un `VALUES` de preguntas de Git, como reemplazo de la tabla de tickets del curso.
-- La última celda solo muestra la tabla si ya existe; la inference table aparece después de la primera request y el log puede tardar hasta una hora.
-
-### 8.2 Notebook `4.2- Online Monitoring.py`
-
-- Lee la inference table **`git_agent_endpoint_payload`**.
-- `unpack_requests` extrae la última pregunta del request (`input[*].content`) y el último texto de la response (`output[*].content[*].text`), filtrando `status_code = 200`.
-- Calcula por fila:
-  - `token_count_input` / `token_count_output` con `tiktoken`,
-  - `toxicity_input` / `toxicity_output` con `evaluate` (modelo de toxicidad).
-- Escribe en streaming (`trigger(availableNow=True)`) a la tabla **`git_agent_processed_inferences`**, con checkpoint en `{project.cache_volume}/git_agent_processed_inferences`.
-- Antes de escribir descarta las columnas de metadatos del payload, pero solo las que existen en la tabla real: las inference tables legacy y las de AI Gateway usan nombres distintos (`date`/`timestamp_ms` vs. `request_date`/`request_time`/`requester`).
-
-### 8.3 Front de consumo (`front/`)
-
-- Interfaz de **una sola pregunta**: un campo de entrada y un panel de respuesta que se reemplaza con la siguiente. No hay chat ni hilo.
-- El agente es **stateless**: en `2- AI Agents/agent.py` el `session_id` solo alimenta `mlflow.trace.session`; no hay checkpointer ni memoria. Mandar historial desde el front simularía un hilo que el servidor no mantiene.
-- Un proxy en Node (`server.js`) sirve el front estático y reenvía `POST /api/ask` a `POST /serving-endpoints/git_agent_endpoint/invocations` con `{"input": [{"role": "user", "content": ...}]}`.
-- El token vive en `front/.env` (gitignored) y nunca llega al navegador; `env.example` es la plantilla.
-- El front y el proxy comparten origen (`npm start` sirve ambos), así que no hay CORS y el navegador nunca ve credenciales.
-- **También corre como Databricks App** (`front/app.yaml`): el runtime inyecta `DATABRICKS_HOST`, `PORT` y las credenciales del service principal de la app, y `server.js` las canjea por un token OAuth M2M (scope `all-apis`) que cachea hasta que expira. En ese modo no hay ningún secreto en el repo ni en `.env`.
-- Paleta: fondo gris oscuro (`#1f2227`), superficies `#272b31` y naranja de Git (`#f05033`) como color principal.
-- La respuesta se renderiza con un parser propio (code fences, código inline, negritas) que escapa el HTML antes de formatear.
-- `README.md` y `front/README.md` documentan variables, endpoints del proxy, límites (una pregunta de hasta 6000 caracteres, 12 requests por minuto por IP) y el despliegue paso a paso.
-- Verificación sin Databricks: `npm test` corre 24 tests — renderer (escape de HTML antes de formatear), proxy contra un mock local (un único turno con `Bearer`, validación, `400`, JSON roto, `401` → `502`, `429` → `503`, timeout → `504`) y el canje de credenciales del service principal (token OAuth, cache, que ni el secreto ni el token toquen los logs, y que un token endpoint inalcanzable dé `502` de autenticación en lugar de un falso timeout).
-
----
-
-## 9. Decisiones de diseño
-
-1. **Adaptación del dataset:** el material original era de un curso con ejemplos de teléfonos. Se reemplazó por documentación de Git y se eliminaron todas las referencias al dominio anterior (tablas `smartphones`/`inventory_stock`, agente `dphone_agent`, índice `dphone_vs_index`, preguntas y guidelines de ejemplo).
-2. **Schema único `git-assistnat-agent`:** tablas, funciones, caché y checkpoints viven en el mismo schema que el volumen del dataset.
-3. **Identificadores con guiones:** como el schema contiene guiones, todo SQL usa backticks (`` `git-assistnat-agent` ``). Ejemplo: `ALTER TABLE \`workspace\`.\`git-assistnat-agent\`.gold_docs_chunked ...`.
-4. **`dataset_volume` explícito:** no se deriva del schema; se fija a `/Volumes/workspace/git-assistnat-agent/dataset`.
-5. **Sin descarga desde S3:** se eliminó `download_dataset`; el dataset ya está en el volumen.
-6. **Silver sin `ai_parse_document`:** markdown y texto se decodifican directo; solo el CSV pasa por LLM.
-7. **Chunking por páginas:** los separadores respetan `== page ==` para conservar la estructura de los documentos.
-8. **Span de referencia en la evaluación:** `run_agent` consulta siempre `git_vs_index` antes de llamar al agente para garantizar un span `RETRIEVER` en el trace; sin él, los tres scorers de recuperación quedan en null.
-9. **`@mlflow.trace` explícito en los wrappers:** el autotraceo de `ResponsesAgent` hace que MLflow no envuelva el `predict_fn` durante `evaluate`, así que la raíz del trace no llevaba los datos de la fila.
-10. **Alias `challenger` registrado en `3.1`:** `2.4` solo hace `register_model`; sin `set_registered_model_alias`, `models:/...@challenger` no resuelve.
-11. **Endpoint dedicado de Fase 4:** `2.4` despliega la línea base con `agents.deploy`; `4.1` promueve la última versión registrada a un endpoint propio (`git_agent_endpoint`) para separar el despliegue operativo del notebook de autoría.
-12. **Inference tables por AI Gateway:** el endpoint habilita la captura con `put_ai_gateway` + `AiGatewayInferenceTableConfig` (prefijo `git_agent_endpoint`), porque `auto_capture_config` (inference tables legacy) está deprecado y la API exige `enabled=false`. Así `4.2` tiene una tabla de payloads estable (`git_agent_endpoint_payload`).
-13. **Requests de prueba sin tabla de tickets:** el proyecto no tiene un sistema externo de tickets, así que `4.1` consulta un `VALUES` con preguntas de Git. En producción, la aplicación que use el endpoint genera el tráfico real.
-14. **Versión dinámica del modelo:** `4.1` toma `max(version)` del modelo registrado para que el notebook siga funcionando después de re-registrar `git_agent` en `2.4`.
-15. **Endpoint configurado con `ServedEntityInput`:** `4.1` usa `served_entities` tipados en lugar de `served_models` + `from_dict`, porque `served_models` está deprecado en la API de Serving. La captura de payloads se habilita después, con `put_ai_gateway`, porque las inference tables solo se configuran sobre un endpoint existente.
-16. **Metadatos del payload tolerantes al tipo de tabla:** `4.2` descarta solo las columnas de metadatos que existen, porque el material del curso asumía una única variante de inference table y el `drop` de una columna inexistente aborta el notebook.
-17. **Guarda de primera ejecución:** `4.1` y `4.2` verifican con `spark.catalog.tableExists` que la inference table ya exista antes de mostrarla, para que la primera corrida no falle mientras el endpoint todavía no registró tráfico.
-18. **Inference tables no garantizadas por workspace:** `put_ai_gateway` puede devolver `NotFound: Inference table is not currently supported for this endpoint type in this workspace`. Como el endpoint ya está sirviendo en ese punto, `4.1` captura el error, avisa y deja `inference_table_name = None` en lugar de abortar el notebook.
-19. **Front con proxy propio:** el navegador no puede llamar a Databricks (sin CORS) y un token en el JS queda expuesto, así que `front/` sirve la interfaz y hace el reenvío desde Node. Con PAT no hay scopes; con OAuth de service principal se pide `all-apis` (el scope que documenta Databricks para tokens de workspace, y el que trae el secreto que inyecta el runtime de Apps). El límite real es el permiso `CAN QUERY` sobre el endpoint, no el scope.
-20. **Interfaz de una sola pregunta, sin historial:** el endpoint no guarda estado de conversación (el `session_id` solo etiqueta el trace), así que la UI muestra una pregunta y una respuesta que se reemplaza. Se descartó la UI tipo chat y el `custom_inputs.session_id` para no simular un hilo inexistente.
-21. **Paleta oscura con naranja de Git:** fondo gris oscuro `#1f2227`, superficies `#272b31` y `#f05033` como color principal, para alinear la interfaz con la identidad de Git sin volver al negro del editor.
-22. **El front se despliega como Databricks App, no en Vercel/Netlify:** el límite de 60 s de las funciones síncronas de Netlify no aguanta el cold start de ~1 min del endpoint, y Vercel obliga a reescribir el proxy como handler y a mover el rate limit a un KV. Una app corre dentro del workspace, mantiene el proceso vivo (el rate limit en memoria sigue sirviendo), comparte origen con su propia API y no necesita ningún secreto: el runtime inyecta las credenciales del service principal y el proxy las canjea por un token OAuth. Costo: límites de Free Edition (3 apps, auto-stop a las 24 h) y que el tráfico queda atribuido al service principal de la app, no al usuario.
-
----
-
-## 10. Problemas encontrados y soluciones
-
-| Problema | Causa | Solución |
-|---|---|---|
-| Rutas y ejemplos de teléfonos | Material original de otro curso | Dataset y contenido reemplazados por Git |
-| Faltaba `Includes/` | `%run ../Includes/Lab_Setup` no resolvía | Se creó `Includes/` y se movió `Lab_Setup.ipynb` |
-| `Lab_Setup_02` inexistente | Referencia rota en `2.3` | Se cambió a `../Includes/Lab_Setup` |
-| `ai_parse_document` no aplicaba | El dataset es `.md`/`.txt`/`.csv`, no PDFs | Decodificación UTF-8 directa; CSV a markdown con `ai_query` |
-| SQL fallaba con el schema | El nombre `git-assistnat-agent` tiene guiones | Backticks en todos los identificadores SQL |
-| Tablas `raw/*.csv` inexistentes | Se arrastraban del dataset anterior | Se eliminaron `create_agent_tables` y `create_batch_tables` |
-| Descarga S3 redundante | El dataset ya estaba en el volumen | Se eliminó `download_dataset` y el parámetro `uri` |
-| Modelo/índice con nombres de teléfonos | Restos del curso | Renombrados a `git_agent` y `git_vs_index` |
-| Trace de evaluación sin datos de la fila | `ResponsesAgent` se auto-traza y MLflow no envolvía el wrapper | `@mlflow.trace` explícito en `predict_wrapper` y `challenger_predict_wrapper` |
-| Scorers de recuperación en null | El agente no siempre emite un span `RETRIEVER` | Consulta de referencia a `git_vs_index` antes de cada llamada |
-| `models:/...@challenger` no resolvía | `2.4` nunca registraba el alias | Alias registrado en `3.1` apuntando a la versión más nueva |
-| Extracción de respuesta con `TypeError` | `predict()` devuelve un objeto pydantic, no un dict | `extract_response_text()` tolera dict y pydantic |
-| Referencias de teléfonos en Fase 4 | Material original del curso (`dphone_endpoint`, `dphone_agent`, `customer_support_tickets`) | Renombrados a `git_agent_endpoint`, `git_agent`, preguntas Git inline |
-| `Lab_Setup_04` inexistente | El material original traía un setup propio de la fase 4 | `%run ../Includes/Lab_Setup` y `project` en ambos notebooks |
-| Endpoint no re-ejecutable | `create_and_wait` falla si el endpoint ya existe | `get` + `update_config_and_wait`, o `create_and_wait` si no existe |
-| Inference table inexistente | El curso asumía `dphone_inference_payload` ya creada | Inference tables habilitadas por API sobre el endpoint |
-| `InvalidParameterValue: Legacy inference tables have been deprecated` | `auto_capture_config` ya no admite `enabled=true` | Se reemplazó por AI Gateway (`put_ai_gateway` + `AiGatewayInferenceTableConfig`) |
-| `status_code` comparado como string | Tipo de columna distinto entre payloads | Cast explícito a string antes de comparar con `"200"` |
-| Tokens con valores nulos | `tiktoken` falla con `None` | `fillna("")` en los pandas UDF |
-| `drop` de metadatos con nombres de otra variante de inference table | El curso asumía las columnas de una sola variante | Se descartan solo las columnas presentes en la tabla real |
-| `display` de la inference table antes de que exista | El endpoint todavía no había registrado tráfico | Guarda con `spark.catalog.tableExists` y mensaje de espera |
-| `NotFound: Inference table is not currently supported for this endpoint type in this workspace` | El workspace no habilita inference tables para endpoints de agente | `4.1` captura el error y sigue; el endpoint responde pero `4.2` no tiene payloads |
-| Front web bloqueado por CORS y token expuesto | Databricks no habilita CORS y el token quedaría en el JS | Proxy Node: el navegador habla con el proxy y el token vive en `front/.env` |
-
----
-
-## 11. Estado actual y próximos pasos
-
-### Completado
-
-- [x] Estructura de proyecto y `Lab_Setup`.
-- [x] Pipeline Bronze → Silver → Gold.
-- [x] Índice `git_vs_index` y pruebas de búsqueda.
-- [x] Funciones UC (`search_git_docs`, `get_current_user`, `build_reference`).
-- [x] Agente tool-calling `git_agent` con registro y despliegue configurados.
-- [x] Cierre de Fase 3: evaluación con `mlflow.genai.evaluate` y guidelines de Git.
-- [x] `README.md` actualizado con arquitectura, dataset y guía de ejecución.
-- [x] Fase 4 implementada: `4.1` (endpoint + inference table) y `4.2` (monitoreo en streaming).
-- [x] Endpoint `git_agent_endpoint` desplegado y respondiendo consultas de Git vía `ai_query`.
-- [x] Front de consumo (`front/`) con proxy Node, `.env` para el token y verificación local con un mock.
-
-### Pendiente
-
-- [ ] Captura de payloads: este workspace rechaza inference tables para endpoints de agente, así que `4.2` no tiene datos. Requiere otro workspace o una tabla de payloads propia.
-- [ ] Correr el front contra el endpoint real con un token válido y documentar la evidencia.
-- [ ] Ejecución end-to-end documentada con evidencias (capturas/tablas).
-- [ ] Entrega final.
-
----
-
-## 12. Evidencia de commits
-
-| Commit | Fecha | Descripción |
-|---|---|---|
-| `99d31c8` | 2026-12-03 | Notebook de evaluación 3.1: trace, span de recuperación, alias `challenger` |
-| `c404a78` | 2026-11-19 | Fix de errores tras pruebas en Databricks |
-| `c6535aa` | 2026-11-19 | Refactor del agente Git: modelo, evaluación y tool-calling |
-| `ba0dc96` | 2026-11-19 | Guías de Git: SSH, tags, PRs, conflictos, seguridad, stash, aliases |
-| `a55df52` | 2026-11-19 | Guías de Git y troubleshooting |
+- `ba0dc96`, `a55df52` — cargan el dataset: guías, recetario y troubleshooting.
+- `c6535aa` — refactor al dominio Git: modelo, evaluación y tool-calling.
+- `99d31c8`, `c3c060d` — cierre de la evaluación, con trace propio y alias.
+- `320e0c2`, `ccede9f`, `4eedc2c` — Fase 4: notebooks, AI Gateway y la guarda para workspaces que rechazan inference tables.
+- `2a27f15` — backticks que faltaban en `4.2`.
+- `ffcaf63`, `edf7a54` — el front y el fix del BOM.
