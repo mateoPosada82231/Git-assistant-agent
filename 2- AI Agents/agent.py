@@ -58,7 +58,9 @@ def create_tool_info(tool_spec, exec_fn_param: Optional[Callable] = None):
     def exec_fn(**kwargs):
         function_result = uc_function_client.execute_function(udf_name, kwargs)
         if function_result.error is not None:
-            return function_result.error
+            # Label the failure so the model can tell it apart from a real answer
+            # instead of calling the same tool again with the same arguments.
+            return f"Error executing tool {udf_name}: {function_result.error}"
         else:
             return function_result.value
     return ToolInfo(name=tool_name, spec=tool_spec, exec_fn=exec_fn_param or exec_fn)
@@ -138,10 +140,17 @@ class ToolCallingAgent(ResponsesAgent):
         Execute tool calls, add them to the running message history, and return a ResponsesStreamEvent w/ tool output
         """
         try:
-            args = json.loads(tool_call.get("arguments"))
+            args = json.loads(tool_call.get("arguments") or "{}")
+            if not isinstance(args, dict):
+                raise ValueError(f"expected a JSON object, got {type(args).__name__}")
+            result = str(self.execute_tool(tool_name=tool_call["name"], args=args))
         except Exception as e:
-            args = {}
-        result = str(self.execute_tool(tool_name=tool_call["name"], args=args))
+            # Feed the failure back as the tool output so the model can correct
+            # itself instead of asking for the same call again.
+            result = (
+                f"Error: tool {tool_call.get('name')} failed: "
+                f"{type(e).__name__}: {e}"
+            )
 
         tool_call_output = self.create_function_call_output_item(tool_call["call_id"], result)
         messages.append(tool_call_output)
@@ -152,16 +161,28 @@ class ToolCallingAgent(ResponsesAgent):
         messages: list[dict[str, Any]],
         max_iter: int = 10,
     ) -> Generator[ResponsesAgentStreamEvent, None, None]:
+        """Ask the model, run every tool call it requests, and repeat.
+
+        ``max_iter`` counts model turns, so the budget matches the number of tool
+        rounds instead of the individual control steps. A turn that requests no
+        tool call ends the loop, which is what makes the agent converge.
+        """
         for _ in range(max_iter):
-            last_msg = messages[-1]
-            if last_msg.get("role", None) == "assistant":
+            start = len(messages)
+            yield from output_to_responses_items_stream(
+                chunks=self.call_llm(messages), aggregator=messages
+            )
+
+            # A single turn can carry text plus several tool calls, and the model
+            # will not move on until every one of them has an output.
+            pending = [
+                item for item in messages[start:] if item.get("type") == "function_call"
+            ]
+            if not pending:
                 return
-            elif last_msg.get("type", None) == "function_call":
-                yield self.handle_tool_call(last_msg, messages)
-            else:
-                yield from output_to_responses_items_stream(
-                    chunks=self.call_llm(messages), aggregator=messages
-                )
+
+            for tool_call in pending:
+                yield self.handle_tool_call(tool_call, messages)
 
         yield ResponsesAgentStreamEvent(
             type="response.output_item.done",

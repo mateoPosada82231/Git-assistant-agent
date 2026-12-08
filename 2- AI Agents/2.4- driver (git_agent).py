@@ -111,7 +111,9 @@
 # MAGIC     def exec_fn(**kwargs):
 # MAGIC         function_result = uc_function_client.execute_function(udf_name, kwargs)
 # MAGIC         if function_result.error is not None:
-# MAGIC             return function_result.error
+# MAGIC             # Label the failure so the model can tell it apart from a real answer
+# MAGIC             # instead of calling the same tool again with the same arguments.
+# MAGIC             return f"Error executing tool {udf_name}: {function_result.error}"
 # MAGIC         else:
 # MAGIC             return function_result.value
 # MAGIC     return ToolInfo(name=tool_name, spec=tool_spec, exec_fn=exec_fn_param or exec_fn)
@@ -191,10 +193,17 @@
 # MAGIC         Execute tool calls, add them to the running message history, and return a ResponsesStreamEvent w/ tool output
 # MAGIC         """
 # MAGIC         try:
-# MAGIC             args = json.loads(tool_call.get("arguments"))
+# MAGIC             args = json.loads(tool_call.get("arguments") or "{}")
+# MAGIC             if not isinstance(args, dict):
+# MAGIC                 raise ValueError(f"expected a JSON object, got {type(args).__name__}")
+# MAGIC             result = str(self.execute_tool(tool_name=tool_call["name"], args=args))
 # MAGIC         except Exception as e:
-# MAGIC             args = {}
-# MAGIC         result = str(self.execute_tool(tool_name=tool_call["name"], args=args))
+# MAGIC             # Feed the failure back as the tool output so the model can correct
+# MAGIC             # itself instead of asking for the same call again.
+# MAGIC             result = (
+# MAGIC                 f"Error: tool {tool_call.get('name')} failed: "
+# MAGIC                 f"{type(e).__name__}: {e}"
+# MAGIC             )
 # MAGIC
 # MAGIC         tool_call_output = self.create_function_call_output_item(tool_call["call_id"], result)
 # MAGIC         messages.append(tool_call_output)
@@ -205,16 +214,28 @@
 # MAGIC         messages: list[dict[str, Any]],
 # MAGIC         max_iter: int = 10,
 # MAGIC     ) -> Generator[ResponsesAgentStreamEvent, None, None]:
+# MAGIC         """Ask the model, run every tool call it requests, and repeat.
+# MAGIC
+# MAGIC         ``max_iter`` counts model turns, so the budget matches the number of tool
+# MAGIC         rounds instead of the individual control steps. A turn that requests no
+# MAGIC         tool call ends the loop, which is what makes the agent converge.
+# MAGIC         """
 # MAGIC         for _ in range(max_iter):
-# MAGIC             last_msg = messages[-1]
-# MAGIC             if last_msg.get("role", None) == "assistant":
+# MAGIC             start = len(messages)
+# MAGIC             yield from output_to_responses_items_stream(
+# MAGIC                 chunks=self.call_llm(messages), aggregator=messages
+# MAGIC             )
+# MAGIC
+# MAGIC             # A single turn can carry text plus several tool calls, and the model
+# MAGIC             # will not move on until every one of them has an output.
+# MAGIC             pending = [
+# MAGIC                 item for item in messages[start:] if item.get("type") == "function_call"
+# MAGIC             ]
+# MAGIC             if not pending:
 # MAGIC                 return
-# MAGIC             elif last_msg.get("type", None) == "function_call":
-# MAGIC                 yield self.handle_tool_call(last_msg, messages)
-# MAGIC             else:
-# MAGIC                 yield from output_to_responses_items_stream(
-# MAGIC                     chunks=self.call_llm(messages), aggregator=messages
-# MAGIC                 )
+# MAGIC
+# MAGIC             for tool_call in pending:
+# MAGIC                 yield self.handle_tool_call(tool_call, messages)
 # MAGIC
 # MAGIC         yield ResponsesAgentStreamEvent(
 # MAGIC             type="response.output_item.done",

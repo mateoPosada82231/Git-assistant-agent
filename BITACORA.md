@@ -75,6 +75,9 @@ Corre de dos maneras con el mismo código. Local, con un PAT en `.env`. Y como D
 | `Legacy inference tables have been deprecated` | `auto_capture_config` está muerto; se pasó a `put_ai_gateway` |
 | Inference table rechazada por el workspace | No es un bug nuestro: se captura y el monitoreo queda sin datos |
 | Build de la app: `Error installing packages` | Un BOM al inicio de `package.json`. Node lo tolera, npm no |
+| El agente contestaba `Max iterations reached. Stopping.` | El loop ejecutaba una sola herramienta por turno; ver abajo |
+
+El de las iteraciones merece una línea aparte, porque no fue un typo. El loop miraba `messages[-1]` para decidir qué hacer, pero el agregador de MLflow appendea primero el texto del asistente y **después** cada `function_call` del turno. Con texto más dos herramientas —el caso normal— solo se ejecutaba la última, las demás quedaban sin respuesta, el modelo las volvía a pedir y a las diez vueltas aparecía el mensaje. Ahora el loop ejecuta todas las llamadas nuevas del turno y termina cuando una vuelta no trae ninguna; `max_iter` pasó a contar turnos del modelo en vez de pasos de control.
 
 El resto de los tropiezos tiene una sola causa: restos del curso. Tablas `raw/*.csv` inexistentes, descarga desde S3 de un dataset que ya estaba en el volumen, nombres de teléfonos en modelos e índices. Se fueron eliminando a medida que aparecían.
 
@@ -82,7 +85,7 @@ El resto de los tropiezos tiene una sola causa: restos del curso. Tablas `raw/*.
 
 Completado: pipeline Bronze → Silver → Gold, índice y sus pruebas, funciones UC, agente registrado y desplegado, evaluación con las seis métricas, Fase 4 con el endpoint respondiendo, y el front con 24 tests que no necesitan Databricks.
 
-Pendiente: la captura de payloads necesita un workspace que soporte inference tables para endpoints de agente (o una tabla propia); correr el front contra el endpoint real y guardar la evidencia; y confirmar el primer deploy exitoso de la app.
+Pendiente: re-ejecutar `2.4` y después `4.1` para que el endpoint sirva la versión con el loop corregido; la captura de payloads necesita un workspace que soporte inference tables para endpoints de agente (o una tabla propia); correr el front contra el endpoint real y guardar la evidencia; y confirmar el primer deploy exitoso de la app.
 
 Una última cosa para quien la reciba: las Databricks App no pueden hacerse públicas. Todo usuario se autentica contra el workspace, y para que otro la abra hace falta darle `CAN USE` sobre la app —no necesita permiso sobre el endpoint, porque el proxy usa la identidad de la app.
 
